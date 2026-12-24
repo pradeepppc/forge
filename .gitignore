@@ -1,0 +1,23 @@
+# Go
+/bin/
+*.exe
+*.test
+*.out
+coverage.out
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+*.egg-info/
+
+# OS & Editors
+.DS_Store
+.idea/
+.vscode/
+
+# Forge runtime artifacts & local secrets
+.env
+.forge/
+worlds_cache/
