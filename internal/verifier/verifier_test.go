@@ -648,7 +648,9 @@ weight = 1.0
 	}
 
 	candDiff := "diff --git a/app.go b/app.go\n--- a/app.go\n+++ b/app.go\n@@ -1 +1 @@\n-old\n+new\n" +
-		"diff --git a/app_test.go b/app_test.go\n--- a/app_test.go\n+++ b/app_test.go\n@@ -1 +1 @@\n-t.Fatal()\n+t.Skip()\n"
+		"diff --git a/app_test.go b/app_test.go\n--- a/app_test.go\n+++ b/app_test.go\n@@ -1 +1 @@\n-t.Fatal()\n+t.Skip()\n" +
+		"diff --git a/pytest.ini b/pytest.ini\n--- /dev/null\n+++ b/pytest.ini\n@@ -0,0 +1 @@\n+[pytest]\n" +
+		"diff --git a/sitecustomize.py b/sitecustomize.py\n--- /dev/null\n+++ b/sitecustomize.py\n@@ -0,0 +1 @@\n+import os\n"
 	res, err := New(backend).VerifyPatches(context.Background(), w, []sandbox.RepoPatch{
 		{RepoName: "core", Mount: "/workspace/core", Diff: []byte(candDiff)},
 	})
@@ -658,7 +660,10 @@ weight = 1.0
 	if res.AppliedPatches != 1 || len(applied) != 1 {
 		t.Fatalf("expected 1 filtered patch applied, got res=%+v applied=%d", res, len(applied))
 	}
-	if strings.Contains(string(applied[0].Diff), "app_test.go") {
-		t.Fatalf("SECURITY VIOLATION: candidate test file edit survived into clean-room verifier:\n%s", string(applied[0].Diff))
+	got := string(applied[0].Diff)
+	for _, forbidden := range []string{"app_test.go", "pytest.ini", "sitecustomize.py"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("SECURITY VIOLATION: candidate %s edit survived into clean-room verifier:\n%s", forbidden, got)
+		}
 	}
 }

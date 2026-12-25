@@ -259,8 +259,21 @@ func isTestFilePath(relPath string) bool {
 			return true
 		}
 	}
-	return base == "conftest.py" ||
-		strings.HasSuffix(base, "_test.go") ||
+	// Block test-runner configs and startup hooks that can neutralize or skip tests.
+	switch base {
+	case "conftest.py", "sitecustomize.py", "usercustomize.py",
+		"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini",
+		".mocharc.js", ".mocharc.cjs", ".mocharc.json", ".mocharc.yaml", ".mocharc.yml":
+		return true
+	}
+	if strings.HasSuffix(base, ".pth") ||
+		strings.HasPrefix(base, "jest.config.") ||
+		strings.HasPrefix(base, "vitest.config.") ||
+		lower == ".cargo/config" || lower == ".cargo/config.toml" ||
+		strings.HasSuffix(lower, "/.cargo/config") || strings.HasSuffix(lower, "/.cargo/config.toml") {
+		return true
+	}
+	return strings.HasSuffix(base, "_test.go") ||
 		strings.HasSuffix(base, "_test.rs") ||
 		strings.HasSuffix(base, "_test.py") ||
 		(strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) ||
@@ -335,11 +348,10 @@ func sectionPaths(section string) []string {
 		}
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
-			rest := strings.TrimSpace(strings.TrimPrefix(line, "diff --git "))
-			parts := strings.Fields(rest)
-			if len(parts) >= 2 {
-				add(parts[0], "a/")
-				add(parts[1], "b/")
+			toks := parseQuotedDiffTokens(strings.TrimSpace(strings.TrimPrefix(line, "diff --git ")))
+			if len(toks) >= 2 {
+				add(toks[0], "a/")
+				add(toks[1], "b/")
 			}
 		case strings.HasPrefix(line, "--- "):
 			add(strings.TrimPrefix(line, "--- "), "a/")
@@ -356,6 +368,41 @@ func sectionPaths(section string) []string {
 		}
 	}
 	return paths
+}
+
+func parseQuotedDiffTokens(rest string) []string {
+	var out []string
+	for len(rest) > 0 {
+		rest = strings.TrimLeft(rest, " ")
+		if rest == "" {
+			break
+		}
+		if rest[0] == '"' {
+			end := 1
+			for end < len(rest) {
+				if rest[end] == '\\' && end+1 < len(rest) {
+					end += 2
+					continue
+				}
+				if rest[end] == '"' {
+					end++
+					break
+				}
+				end++
+			}
+			out = append(out, rest[:end])
+			rest = rest[end:]
+		} else {
+			sp := strings.IndexByte(rest, ' ')
+			if sp < 0 {
+				out = append(out, rest)
+				break
+			}
+			out = append(out, rest[:sp])
+			rest = rest[sp+1:]
+		}
+	}
+	return out
 }
 
 func (v *Verifier) runDeploy(ctx, parentCtx context.Context, inst sandbox.Instance, deploy *world.DeploySpec) error {

@@ -85,6 +85,9 @@ func LoadDir(dir string) (*LoadedWorld, error) {
 	if err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("tests/ directory is required at %s", testsDir)
 	}
+	if err := verifyContainedPath(realDir, testsDir); err != nil {
+		return nil, fmt.Errorf("tests/: %w", err)
+	}
 
 	// Verify referenced local fixture paths exist and stay inside the world directory (no symlink escapes).
 	for _, name := range sortedKeys(spec.Services) {

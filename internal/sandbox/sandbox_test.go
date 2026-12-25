@@ -496,12 +496,19 @@ func TestDockerBackend_BaseCommitCheckoutGuards(t *testing.T) {
 		t.Fatalf("expected leading-dash base_commit rejected")
 	}
 
-	// 5. validatePatchDiff must block C-quoted .git paths and mode 120000 symlink diffs.
+	// 5. validatePatchDiff must block C-quoted .git paths, mode 120000 symlinks,
+	// trailing non-git unified diffs, and non-standard prefixes.
 	if err := validatePatchDiff([]byte("diff --git a/x b/x\n--- /dev/null\n+++ \"b/.git/config\"\n@@ -0,0 +1 @@\n+bad\n")); err == nil {
 		t.Fatalf("expected C-quoted .git path rejected")
 	}
 	if err := validatePatchDiff([]byte("diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+/tests/secret\n")); err == nil {
 		t.Fatalf("expected symlink mode 120000 rejected")
+	}
+	if err := validatePatchDiff([]byte("diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+new\n--- a/test_app.py\n+++ b/test_app.py\n@@ -1 +1 @@\n-assert False\n+pass\n")); err == nil {
+		t.Fatalf("expected trailing non-git unified diff rejected")
+	}
+	if err := validatePatchDiff([]byte("diff --git a/app.py b/app.py\n--- c/app.py\n+++ i/app.py\n@@ -1 +1 @@\n-old\n+new\n")); err == nil {
+		t.Fatalf("expected non-standard c/i prefix rejected")
 	}
 
 	// 6. World.Image takes precedence over default ubuntu:24.04 when StartOptions.Image is empty.

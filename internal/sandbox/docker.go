@@ -128,10 +128,13 @@ func (b *DockerBackend) Start(ctx context.Context, opts StartOptions) (Instance,
 			// Skip when SkipBasePatches is set (pre-faulted repos from MaterializeFault are already at their broken base).
 			if !opts.SkipBasePatches {
 				if baseCommit := repoBaseCommits[name]; baseCommit != "" && baseCommit != "HEAD" {
-					gitInfo, gitErr := os.Stat(filepath.Join(dst, ".git"))
+					gitInfo, gitErr := os.Lstat(filepath.Join(dst, ".git"))
 					if gitErr == nil {
-						if !gitInfo.IsDir() {
-							return cleanupOnErr(fmt.Errorf("repo %s has non-directory .git file (worktree/submodule pointers are unsupported for host checkout)", name))
+						if gitInfo.Mode()&os.ModeSymlink != 0 || !gitInfo.IsDir() {
+							return cleanupOnErr(fmt.Errorf("repo %s has non-directory .git file (worktree/submodule/symlink pointers are unsupported for host checkout)", name))
+						}
+						if err := sanitizeStagedGitConfigHost(dst); err != nil {
+							return cleanupOnErr(fmt.Errorf("sanitize .git/config for repo %s: %w", name, err))
 						}
 						if err := b.checkoutBaseCommitHost(ctx, dst, baseCommit); err != nil {
 							return cleanupOnErr(fmt.Errorf("checkout base_commit %s for repo %s: %w", baseCommit, name, err))
@@ -143,7 +146,12 @@ func (b *DockerBackend) Start(ctx context.Context, opts StartOptions) (Instance,
 			// into the staged copy and record refs/forge/base so ExtractDiffs diffs against the broken base.
 			if opts.World.HasBasePatches && !opts.SkipBasePatches {
 				patchFile := filepath.Join(opts.World.BasePatchesDir, name+".patch")
-				if patchBytes, err := os.ReadFile(patchFile); err == nil && len(strings.TrimSpace(string(patchBytes))) > 0 {
+				if patchBytes, ok, err := readRegularWithinWorld(opts.World.Dir, patchFile); err != nil {
+					return cleanupOnErr(fmt.Errorf("read base_patch for repo %s: %w", name, err))
+				} else if ok && len(strings.TrimSpace(string(patchBytes))) > 0 {
+					if err := sanitizeStagedGitConfigHost(dst); err != nil {
+						return cleanupOnErr(fmt.Errorf("sanitize .git/config for repo %s: %w", name, err))
+					}
 					if err := b.applyBasePatchHost(ctx, dst, patchBytes); err != nil {
 						return cleanupOnErr(fmt.Errorf("apply base_patch for repo %s: %w", name, err))
 					}
@@ -366,6 +374,69 @@ func (b *DockerBackend) Fork(ctx context.Context, opts StartOptions, count int) 
 	return instances, nil
 }
 
+func sanitizeStagedGitConfigHost(repoDir string) error {
+	gitDir := filepath.Join(repoDir, ".git")
+	info, err := os.Lstat(gitDir)
+	if err != nil {
+		return nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf(".git must be a real directory")
+	}
+	cfgPath := filepath.Join(gitDir, "config")
+	if fi, lerr := os.Lstat(cfgPath); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf(".git/config must not be a symlink")
+		}
+		if err := os.Remove(cfgPath); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(lerr) {
+		return lerr
+	}
+	const minimalConfig = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tsymlinks = false\n"
+	f, err := os.OpenFile(cfgPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.WriteString(minimalConfig)
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
+}
+
+func readRegularWithinWorld(worldDir, target string) ([]byte, bool, error) {
+	linfo, err := os.Lstat(target)
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("patch %s must be a regular non-symlink file", target)
+	}
+	realRoot, err := filepath.EvalSymlinks(worldDir)
+	if err != nil {
+		return nil, false, err
+	}
+	realTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return nil, false, err
+	}
+	rel, err := filepath.Rel(realRoot, realTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, false, fmt.Errorf("patch %s escapes world directory", target)
+	}
+	if linfo.Size() > defaultMaxPatchSize {
+		return nil, false, fmt.Errorf("patch %s exceeds max size %d", target, defaultMaxPatchSize)
+	}
+	data, err := os.ReadFile(realTarget)
+	return data, true, err
+}
+
 func (b *DockerBackend) checkoutBaseCommitHost(ctx context.Context, repoDir, baseCommit string) error {
 	if strings.HasPrefix(baseCommit, "-") || strings.ContainsAny(baseCommit, "\r\n\x00") {
 		return fmt.Errorf("invalid base_commit %q", baseCommit)
@@ -375,6 +446,9 @@ func (b *DockerBackend) checkoutBaseCommitHost(ctx context.Context, repoDir, bas
 		"-c", "safe.directory=*",
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false",
+		"-c", "core.symlinks=false",
+		"-c", "core.attributesFile=/dev/null",
+		"-c", "protocol.file.allow=never",
 		"-c", "core.pager=cat",
 	}
 	for _, sub := range [][]string{
@@ -403,6 +477,9 @@ func (b *DockerBackend) applyBasePatchHost(ctx context.Context, repoDir string, 
 		"-c", "safe.directory=*",
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false",
+		"-c", "core.symlinks=false",
+		"-c", "core.attributesFile=/dev/null",
+		"-c", "protocol.file.allow=never",
 		"-c", "core.pager=cat",
 	}
 	applyArgs := append(append([]string(nil), baseGit...), "apply", "--binary", "--whitespace=nowarn", "-")
@@ -554,7 +631,9 @@ GIT_INDEX_FILE="$tmpidx" git \
   -c core.hooksPath=/dev/null \
   -c core.fsmonitor=false \
   -c core.pager=cat \
-  diff --no-ext-diff --no-textconv --binary --cached "$base_ref"`
+  -c diff.mnemonicPrefix=false \
+  -c diff.noprefix=false \
+  diff --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ --binary --cached "$base_ref"`
 
 	// Never run git on the host against a container-writable repo (a malicious container could plant
 	// .gitattributes + .git/config clean filters to trigger host RCE). Run inside the isolated container.
@@ -628,7 +707,8 @@ func (d *dockerInstance) ApplyPatches(ctx context.Context, patches []RepoPatch) 
 }
 
 // validatePatchDiff rejects oversized patches, symlink mode diffs (120000),
-// and headers targeting .git/, absolute paths, or '..' (including C-quoted git paths and binary diffs).
+// non-git trailing unified diffs, non-standard prefixes, and headers targeting
+// .git/, absolute paths, or '..' (including C-quoted git paths and binary diffs).
 func validatePatchDiff(diff []byte) error {
 	if len(diff) > defaultMaxPatchSize {
 		return fmt.Errorf("patch size %d exceeds max allowed %d bytes", len(diff), defaultMaxPatchSize)
@@ -636,7 +716,9 @@ func validatePatchDiff(diff []byte) error {
 	scanner := bufio.NewScanner(bytes.NewReader(diff))
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	inHeader := true
-	checkTarget := func(raw, prefix string) error {
+	inBinary := false
+	oldRem, newRem := 0, 0
+	checkTarget := func(raw, requiredPrefix string) error {
 		target := raw
 		if tab := strings.IndexByte(target, '\t'); tab >= 0 {
 			target = target[:tab]
@@ -652,8 +734,11 @@ func validatePatchDiff(diff []byte) error {
 		if target == "" || target == "/dev/null" {
 			return nil
 		}
-		if prefix != "" {
-			target = strings.TrimPrefix(target, prefix)
+		if requiredPrefix != "" {
+			if !strings.HasPrefix(target, requiredPrefix) {
+				return fmt.Errorf("patch header %q must use standard %q prefix", target, requiredPrefix)
+			}
+			target = strings.TrimPrefix(target, requiredPrefix)
 		}
 		if strings.HasPrefix(target, "/") {
 			return fmt.Errorf("patch header targets absolute path %q", target)
@@ -673,25 +758,69 @@ func validatePatchDiff(diff []byte) error {
 		line := strings.TrimRight(scanner.Text(), "\r")
 		if strings.HasPrefix(line, "diff --git ") {
 			inHeader = true
-			for _, tok := range parseDiffGitHeaderPaths(line) {
-				if err := checkTarget(tok, ""); err != nil {
-					return err
-				}
+			inBinary = false
+			oldRem, newRem = 0, 0
+			rawToks := parseDiffGitHeaderRawTokens(line)
+			if len(rawToks) < 2 {
+				return fmt.Errorf("malformed diff --git header %q", line)
+			}
+			if err := checkTarget(rawToks[0], "a/"); err != nil {
+				return err
+			}
+			if err := checkTarget(rawToks[1], "b/"); err != nil {
+				return err
 			}
 			continue
 		}
-		if strings.HasPrefix(line, "@@ ") || strings.HasPrefix(line, "GIT binary patch") {
+		if strings.HasPrefix(line, "GIT binary patch") {
 			inHeader = false
+			inBinary = true
+			continue
+		}
+		if inBinary {
+			if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, "@@ ") {
+				return fmt.Errorf("trailing non-git unified diff header %q after binary patch is forbidden", line)
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "@@ ") {
+			o, n, ok := parseHunkCounts(line)
+			if !ok {
+				return fmt.Errorf("invalid unified diff hunk header %q", line)
+			}
+			inHeader = false
+			oldRem, newRem = o, n
 			continue
 		}
 		if !inHeader {
+			if oldRem > 0 || newRem > 0 {
+				switch {
+				case strings.HasPrefix(line, "-"):
+					oldRem--
+				case strings.HasPrefix(line, "+"):
+					newRem--
+				case strings.HasPrefix(line, " ") || line == "":
+					oldRem--
+					newRem--
+				case strings.HasPrefix(line, `\ No newline at end of file`):
+					// does not decrement line counts
+				default:
+					return fmt.Errorf("unexpected line inside diff hunk: %q", line)
+				}
+				continue
+			}
+			// Outside active hunk: reject any trailing non-git unified diff headers (e.g. `--- ` / `+++ `).
+			if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") {
+				return fmt.Errorf("trailing non-git unified diff header %q is forbidden (must start with 'diff --git')", line)
+			}
 			continue
 		}
-		if strings.HasSuffix(line, " 120000") && (strings.HasPrefix(line, "new file mode ") ||
-			strings.HasPrefix(line, "deleted file mode ") ||
-			strings.HasPrefix(line, "old mode ") ||
-			strings.HasPrefix(line, "new mode ") ||
-			strings.HasPrefix(line, "index ")) {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasSuffix(trimmed, " 120000") && (strings.HasPrefix(trimmed, "new file mode ") ||
+			strings.HasPrefix(trimmed, "deleted file mode ") ||
+			strings.HasPrefix(trimmed, "old mode ") ||
+			strings.HasPrefix(trimmed, "new mode ") ||
+			strings.HasPrefix(trimmed, "index ")) {
 			return fmt.Errorf("patch contains forbidden symlink mode (120000)")
 		}
 		switch {
@@ -724,7 +853,34 @@ func validatePatchDiff(diff []byte) error {
 	return scanner.Err()
 }
 
-func parseDiffGitHeaderPaths(line string) []string {
+func parseHunkCounts(line string) (oldCount, newCount int, ok bool) {
+	// Format: @@ -start[,count] +start[,count] @@ ...
+	if !strings.HasPrefix(line, "@@ ") {
+		return 0, 0, false
+	}
+	end := strings.Index(line[3:], " @@")
+	if end < 0 {
+		return 0, 0, false
+	}
+	fields := strings.Fields(line[3 : 3+end])
+	if len(fields) < 2 || !strings.HasPrefix(fields[0], "-") || !strings.HasPrefix(fields[1], "+") {
+		return 0, 0, false
+	}
+	parseRange := func(tok string) (int, bool) {
+		body := tok[1:]
+		if comma := strings.IndexByte(body, ','); comma >= 0 {
+			n, err := strconv.Atoi(body[comma+1:])
+			return n, err == nil && n >= 0
+		}
+		_, err := strconv.Atoi(body)
+		return 1, err == nil
+	}
+	o, ok1 := parseRange(fields[0])
+	n, ok2 := parseRange(fields[1])
+	return o, n, ok1 && ok2
+}
+
+func parseDiffGitHeaderRawTokens(line string) []string {
 	rest := strings.TrimSpace(strings.TrimPrefix(line, "diff --git "))
 	var rawTokens []string
 	for len(rest) > 0 {
@@ -757,23 +913,7 @@ func parseDiffGitHeaderPaths(line string) []string {
 			rest = rest[sp+1:]
 		}
 	}
-	var out []string
-	for i, tok := range rawTokens {
-		if strings.HasPrefix(tok, "\"") && strings.HasSuffix(tok, "\"") {
-			if uq, err := strconv.Unquote(tok); err == nil {
-				tok = uq
-			}
-		}
-		if i == 0 {
-			tok = strings.TrimPrefix(tok, "a/")
-		} else if i == 1 {
-			tok = strings.TrimPrefix(tok, "b/")
-		}
-		if tok != "" {
-			out = append(out, tok)
-		}
-	}
-	return out
+	return rawTokens
 }
 
 // Destroy tears down all containers, the isolated network, and any staged host files. Idempotent.

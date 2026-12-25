@@ -15,6 +15,7 @@ var (
 	jiraTicketRe       = regexp.MustCompile(`\b[A-Z]{2,10}-[0-9]{1,7}\b`)
 	ghCrossRepoIssueRe = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_./-])([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)#([0-9]{1,7})\b`)
 	ghIssueRe          = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_./-])#([0-9]{1,7})\b`)
+	validHexSHARe      = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
 	commitRecSep       = "\x1e"
 	commitUnitSep      = "\x1f"
 )
@@ -96,9 +97,9 @@ func ScanRepoCommits(ctx context.Context, repoName, repoDir string, maxCommits i
 		}
 		sha := strings.TrimSpace(parts[0])
 		parents := strings.Fields(strings.TrimSpace(parts[1]))
-		if sha == "" || len(parents) == 0 {
+		if !validHexSHARe.MatchString(sha) || len(parents) == 0 || !validHexSHARe.MatchString(parents[0]) {
 			logIdx++
-			continue // skip root commit (no parent to diff against)
+			continue // skip root commits or malformed/injected records
 		}
 		author := strings.ToLower(strings.TrimSpace(parts[2]))
 		unixSec, err := strconv.ParseInt(strings.TrimSpace(parts[3]), 10, 64)
@@ -403,6 +404,9 @@ func materializeWindow(
 		}
 		baseSHA := baseCommits[repo]
 		targetSHA := targetCommits[repo]
+		if !validHexSHARe.MatchString(baseSHA) || !validHexSHARe.MatchString(targetSHA) {
+			return FeatureTier{}, fmt.Errorf("invalid commit SHA for %s (%q..%q)", repo, baseSHA, targetSHA)
+		}
 
 		if len(codeFiles[repo]) > 0 {
 			files := sortedSet(codeFiles[repo])

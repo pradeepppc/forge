@@ -89,6 +89,9 @@ func MaterializeFault(
 		if err := copyGitRepo(srcDir, dstDir); err != nil {
 			return MaterializedFault{}, fmt.Errorf("stage repo %s: %w", repo, err)
 		}
+		if err := sanitizeStagedGitConfig(dstDir); err != nil {
+			return MaterializedFault{}, fmt.Errorf("sanitize .git/config in %s: %w", repo, err)
+		}
 		res.BrokenRepoDirs[repo] = dstDir
 
 		origSHA, err := runGit(ctx, dstDir, "rev-parse", "HEAD")
@@ -164,7 +167,7 @@ func MaterializeFault(
 		if _, err := runGit(ctx, dstDir,
 			"-c", "user.name=forge-miner",
 			"-c", "user.email=forge-miner@local",
-			"commit", "--no-gpg-sign", "-m", "forge: inject fault base",
+			"commit", "--no-verify", "--no-gpg-sign", "-m", "forge: inject fault base",
 		); err != nil {
 			return MaterializedFault{}, fmt.Errorf("git commit broken base in %s: %w", repo, err)
 		}
@@ -196,10 +199,18 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 		"-c", "safe.directory=*",
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false",
+		"-c", "core.symlinks=false",
+		"-c", "core.attributesFile=/dev/null",
+		"-c", "protocol.file.allow=never",
 		"-c", "core.pager=cat",
 	}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_ATTR_NOSYSTEM=1",
+	)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -209,13 +220,32 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	return stdout.String(), nil
 }
 
+// sanitizeStagedGitConfig replaces <repoDir>/.git/config with a minimal safe config
+// so untrusted filter.<name>.clean/smudge/process entries cannot execute on the host.
+func sanitizeStagedGitConfig(repoDir string) error {
+	gitDir := filepath.Join(repoDir, ".git")
+	info, err := os.Lstat(gitDir)
+	if err != nil {
+		return nil // non-git dir
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf(".git must be a real directory (symlinks/worktrees unsupported)")
+	}
+	cfgPath := filepath.Join(gitDir, "config")
+	const minimalConfig = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tsymlinks = false\n"
+	return os.WriteFile(cfgPath, []byte(minimalConfig), 0o600)
+}
+
 func copyGitRepo(src, dst string) error {
 	return copyDirClean(src, dst)
 }
 
 func hasGitSegment(relPath string) bool {
-	for _, seg := range strings.Split(relPath, "/") {
-		if seg == ".git" {
+	for _, seg := range strings.Split(strings.ReplaceAll(relPath, "\\", "/"), "/") {
+		if strings.EqualFold(seg, ".git") ||
+			strings.EqualFold(seg, ".gitattributes") ||
+			strings.EqualFold(seg, ".gitmodules") ||
+			strings.EqualFold(seg, ".gitconfig") {
 			return true
 		}
 	}

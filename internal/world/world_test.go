@@ -329,8 +329,8 @@ func TestParsers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		// nested: 2 pass, 1 fail, 1 skip; cases: 1 pass, 1 fail, 1 skip => 3 pass, 2 fail, 2 skip => 3/5 = 0.6
-		if res.Passed != 3 || res.Failed != 2 || res.Skipped != 2 || math.Abs(res.Score-0.6) > 1e-6 {
+		// nested: 2 pass, 1 fail, 1 skip; cases: 1 pass, 1 fail, 1 skip => 3 pass, 2 fail, 2 skip => 3/7
+		if res.Passed != 3 || res.Failed != 2 || res.Skipped != 2 || math.Abs(res.Score-(3.0/7.0)) > 1e-6 {
 			t.Fatalf("unexpected counts: %+v", res)
 		}
 	})
@@ -388,8 +388,8 @@ func TestParsers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		// 1 pass, 2 fail (timeout + aborted), 1 skipped => 1/3
-		if res.Passed != 1 || res.Failed != 2 || res.Skipped != 1 || math.Abs(res.Score-(1.0/3.0)) > 1e-6 {
+		// 1 pass, 2 fail (timeout + aborted), 1 skipped => 1/4 = 0.25
+		if res.Passed != 1 || res.Failed != 2 || res.Skipped != 1 || math.Abs(res.Score-0.25) > 1e-6 {
 			t.Fatalf("unexpected result: %+v", res)
 		}
 	})
@@ -403,8 +403,29 @@ func TestParsers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if res.Passed != 7 || res.Failed != 3 || res.Skipped != 2 || math.Abs(res.Score-0.7) > 1e-6 {
+		// 7 / (7 + 3 + 2) = 7/12
+		if res.Passed != 7 || res.Failed != 3 || res.Skipped != 2 || math.Abs(res.Score-(7.0/12.0)) > 1e-6 {
 			t.Fatalf("unexpected result: %+v", res)
+		}
+	})
+
+	t.Run("anti-hack: skipped tests cannot inflate score to 1.0 and fail is sticky", func(t *testing.T) {
+		// 1 pass + 99 skipped must score 0.01, never 1.0
+		skipJSON := `{"summary":{"passed":1,"failed":0,"error":0,"skipped":99,"total":100}}`
+		res, err := ParseStageOutput(ParserPytestJSON, 0, []byte(skipJSON), nil)
+		if err != nil || math.Abs(res.Score-0.01) > 1e-6 {
+			t.Fatalf("expected 0.01 score for 1 pass + 99 skip, got %+v err=%v", res, err)
+		}
+		// Spoofed duplicate ok/pass events cannot overwrite a failure or inflate cargo count
+		spoofCargo := strings.Join([]string{
+			`{"type":"test","event":"started","name":"t1"}`,
+			`{"type":"test","event":"failed","name":"t1"}`,
+			`{"type":"test","event":"ok","name":"t1"}`,
+			`{"type":"test","event":"ok","name":"t1"}`,
+		}, "\n")
+		cres, err := ParseStageOutput(ParserCargoJSON, 1, []byte(spoofCargo), nil)
+		if err != nil || cres.Failed != 1 || cres.Passed != 0 || cres.Score != 0 {
+			t.Fatalf("expected sticky fail & dedup in cargo-json, got %+v err=%v", cres, err)
 		}
 	})
 }

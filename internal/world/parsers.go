@@ -177,7 +177,10 @@ func parseGoTestJSON(data []byte) (ParseResult, error) {
 				outcomes[key] = "run"
 			}
 		case "pass", "fail", "skip":
-			outcomes[key] = ev.Action
+			// Make "fail" sticky so a later spoofed "pass" line cannot overwrite an earlier failure.
+			if outcomes[key] != "fail" || ev.Action == "fail" {
+				outcomes[key] = ev.Action
+			}
 			if ev.Action == "fail" {
 				pkgHasFail[ev.Package] = true
 			}
@@ -241,8 +244,7 @@ func parseCargoJSON(data []byte) (ParseResult, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
-	started := make(map[string]bool)
-	var passed, failed, skipped int
+	outcomes := make(map[string]string) // test name -> started|ok|failed|ignored
 	seenTestEvents := false
 
 	for scanner.Scan() {
@@ -258,21 +260,25 @@ func parseCargoJSON(data []byte) (ParseResult, error) {
 			continue
 		}
 		seenTestEvents = true
-		if ev.Type != "test" {
+		if ev.Type != "test" || ev.Name == "" {
 			continue
 		}
 		switch ev.Event {
 		case "started":
-			started[ev.Name] = true
+			if _, exists := outcomes[ev.Name]; !exists {
+				outcomes[ev.Name] = "started"
+			}
 		case "ok":
-			delete(started, ev.Name)
-			passed++
+			// Deduplicate by test name and keep failures sticky.
+			if outcomes[ev.Name] != "failed" {
+				outcomes[ev.Name] = "ok"
+			}
 		case "failed", "timeout":
-			delete(started, ev.Name)
-			failed++
+			outcomes[ev.Name] = "failed"
 		case "ignored":
-			delete(started, ev.Name)
-			skipped++
+			if outcomes[ev.Name] != "failed" {
+				outcomes[ev.Name] = "ignored"
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -282,8 +288,18 @@ func parseCargoJSON(data []byte) (ParseResult, error) {
 		return ParseResult{}, fmt.Errorf("no valid cargo test JSON events found")
 	}
 
-	// Any test that started and never finished (e.g. segfault/abort) counts as failed.
-	failed += len(started)
+	var passed, failed, skipped int
+	for _, state := range outcomes {
+		switch state {
+		case "ok":
+			passed++
+		case "failed", "started":
+			// Any test that started and never finished (e.g. segfault/abort) counts as failed.
+			failed++
+		case "ignored":
+			skipped++
+		}
+	}
 
 	return buildFractionResult(passed, failed, skipped), nil
 }
@@ -321,16 +337,17 @@ func parsePytestJSON(data []byte) (ParseResult, error) {
 }
 
 func buildFractionResult(passed, failed, skipped int) ParseResult {
-	effective := passed + failed
+	// Include skipped tests in the denominator so skipping tests can never inflate score to 1.0.
+	total := passed + failed + skipped
 	score := 0.0
-	if effective > 0 {
-		score = float64(passed) / float64(effective)
+	if total > 0 {
+		score = float64(passed) / float64(total)
 	}
 	return ParseResult{
 		Passed:  passed,
 		Failed:  failed,
 		Skipped: skipped,
-		Total:   passed + failed + skipped,
+		Total:   total,
 		Score:   clamp01(score),
 	}
 }
