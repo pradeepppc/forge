@@ -250,3 +250,57 @@ func TestTicketScoping_SpanCap_AndMaxLines(t *testing.T) {
 		t.Fatalf("expected MaxChangedLines=3 to reject 5-line diff")
 	}
 }
+
+func TestUntouchedRepoPinnedToHistoricalTimestamp(t *testing.T) {
+	ctx := context.Background()
+	repoA := initTempGitRepo(t, map[string]string{"README.md": "repo-a\n"})
+	repoB := initTempGitRepo(t, map[string]string{"README.md": "repo-b\n"})
+
+	t0 := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	t1 := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// repoB has an old commit (t0) and a much newer commit (t2).
+	commitFile(t, repoB, "lib.go", "package lib\n// v1\n", "dev@example.com", "init lib", t0)
+	oldB, err := runGit(ctx, repoB, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldB = strings.TrimSpace(oldB)
+	commitFile(t, repoB, "lib.go", "package lib\n// v2 breaking\n", "dev@example.com", "breaking v2", t2)
+
+	// repoA has a 2-CL feature at t1 (between t0 and t2).
+	commitFile(t, repoA, "app.go", "package app\nfunc A() {}\n", "dev@example.com", "init app", t0)
+	commitFile(t, repoA, "app.go", "package app\nfunc A() {}\nfunc B() int { return 1 }\n", "dev@example.com", "FEAT-9: part 1", t1)
+	commitFile(t, repoA, "app_test.go", "package app\n// test B\n", "dev@example.com", "FEAT-9: test B", t1.Add(time.Hour))
+
+	nodesA, err := ScanRepoCommits(ctx, "repo-a", repoA, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clusters := BuildFeatureClusters(nodesA, ClusterOptions{MinCommits: 2})
+	if len(clusters) != 1 {
+		t.Fatalf("expected 1 cluster, got %d", len(clusters))
+	}
+	tiers, err := MaterializeClusterTiers(ctx, clusters[0], map[string]string{
+		"repo-a": repoA,
+		"repo-b": repoB,
+	}, ComplexityPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tiers) == 0 {
+		t.Fatalf("expected at least 1 tier")
+	}
+	// Untouched repo-b MUST be pinned to oldB (from t0 <= t1), NOT modern HEAD (t2).
+	if got := tiers[0].BaseCommits["repo-b"]; got != oldB {
+		t.Fatalf("expected untouched repo-b pinned to %s (t0), got %s", oldB, got)
+	}
+
+	// Fallback when no commit predates ts: must return oldest reachable commit, not empty.
+	ancient := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	oldest, err := ResolveCommitAtOrBefore(ctx, repoB, ancient)
+	if err != nil || oldest == "" {
+		t.Fatalf("expected oldest reachable commit fallback, got sha=%q err=%v", oldest, err)
+	}
+}

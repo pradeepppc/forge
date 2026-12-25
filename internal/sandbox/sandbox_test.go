@@ -203,14 +203,17 @@ func TestDockerBackend_StartAntiHackHealthcheckAndDestroy(t *testing.T) {
 		}
 
 		calls := fr.allCalls()
-		// network + postgres + payments + 2x pg_isready + workspace = 6
-		if len(calls) != 6 {
-			t.Fatalf("expected 6 docker calls, got %d: %+v", len(calls), calls)
+		// network + 3x git base_commit checkout/clean/ref + postgres + payments + 2x pg_isready + workspace = 9
+		if len(calls) != 9 {
+			t.Fatalf("expected 9 calls, got %d: %+v", len(calls), calls)
 		}
 		if !containsAll(calls[0].Args, "network", "create", "--internal", "forge-net-r-agent-1") {
 			t.Fatalf("expected --internal network create, got: %v", calls[0].Args)
 		}
-		wsJoined := strings.Join(calls[5].Args, " ")
+		if calls[1].Name != "git" || !containsAll(calls[1].Args, "checkout", "--force", "--detach", "aaa111") {
+			t.Fatalf("expected git checkout --force --detach aaa111, got: %+v", calls[1])
+		}
+		wsJoined := strings.Join(calls[8].Args, " ")
 		if strings.Contains(wsJoined, "target=/tests") || strings.Contains(wsJoined, ":/tests") {
 			t.Fatalf("SECURITY VIOLATION: agent workspace must not mount /tests, got: %s", wsJoined)
 		}
@@ -436,6 +439,51 @@ func TestOSCommandRunner(t *testing.T) {
 	_, err = r.Run(cCtx, nil, "sh", "-c", "sleep 2")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got: %v", err)
+	}
+}
+
+func TestDockerBackend_BaseCommitCheckoutGuards(t *testing.T) {
+	w := makeTestWorld(t)
+
+	// 1. SkipBasePatches == true must skip checkoutBaseCommitHost (never clobber pre-faulted repos).
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fr := &fakeRunner{}
+	b := &DockerBackend{DockerBin: "docker", Runner: fr, StagingRoot: t.TempDir(), HealthcheckInterval: time.Millisecond}
+	inst, err := b.Start(context.Background(), StartOptions{
+		World:           w,
+		RepoSourceDirs:  map[string]string{"api-gateway": repoDir},
+		SkipBasePatches: true,
+	})
+	if err != nil {
+		t.Fatalf("Start with SkipBasePatches: %v", err)
+	}
+	for _, c := range fr.allCalls() {
+		if c.Name == "git" {
+			t.Fatalf("expected no host git checkout when SkipBasePatches=true, got: %+v", c)
+		}
+	}
+	_ = inst.Destroy(context.Background())
+
+	// 2. Non-directory .git pointer file (worktree/submodule) must be rejected.
+	wtDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: /host/repo/.git/worktrees/wt1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fr2 := &fakeRunner{}
+	b2 := &DockerBackend{DockerBin: "docker", Runner: fr2, StagingRoot: t.TempDir(), HealthcheckInterval: time.Millisecond}
+	if _, err := b2.Start(context.Background(), StartOptions{
+		World:          w,
+		RepoSourceDirs: map[string]string{"api-gateway": wtDir},
+	}); err == nil || !strings.Contains(err.Error(), "non-directory .git file") {
+		t.Fatalf("expected non-directory .git file rejection, got: %v", err)
+	}
+
+	// 3. Flag injection in base_commit must be rejected.
+	if err := b2.checkoutBaseCommitHost(context.Background(), repoDir, "--upload-pack=evil"); err == nil {
+		t.Fatalf("expected leading-dash base_commit rejected")
 	}
 }
 

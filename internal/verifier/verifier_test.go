@@ -570,3 +570,31 @@ weight = 1.0
 		t.Fatalf("expected symlink escape error before container start, got: %v", err)
 	}
 }
+
+func TestGenerateMutants_SkipsNonCodeFiles(t *testing.T) {
+	// CHANGELOG.md appears alphabetically before src/app.py; mutants must mutate src/app.py, never CHANGELOG.md.
+	diff := "diff --git a/CHANGELOG.md b/CHANGELOG.md\n--- a/CHANGELOG.md\n+++ b/CHANGELOG.md\n@@ -1 +1,2 @@\n # Log\n+- added feature x == 1\n" +
+		"diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1,2 @@\n def f(x):\n+    return x == 1\n"
+	mutants := GenerateMutants([]sandbox.RepoPatch{{RepoName: "app", Mount: "/workspace/app", Diff: []byte(diff)}})
+	if len(mutants) == 0 {
+		t.Fatalf("expected mutants generated for src/app.py")
+	}
+	for _, m := range mutants {
+		got := string(m.Patches[0].Diff)
+		if !strings.Contains(got, "+- added feature x == 1") {
+			t.Fatalf("mutant %s unexpectedly mutated CHANGELOG.md:\n%s", m.Name, got)
+		}
+	}
+
+	// Deletion-only diff touching README.md and src/app.py must restore a line in src/app.py, not README.md.
+	delDiff := "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,2 +1 @@\n # Title\n-old doc line\n" +
+		"diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1,2 +1 @@\n def f():\n-    return 0\n"
+	delMutants := GenerateMutants([]sandbox.RepoPatch{{RepoName: "app", Mount: "/workspace/app", Diff: []byte(delDiff)}})
+	if len(delMutants) != 1 || delMutants[0].Name != "keep-deleted-line" {
+		t.Fatalf("expected keep-deleted-line mutant, got: %+v", delMutants)
+	}
+	gotDel := string(delMutants[0].Patches[0].Diff)
+	if !strings.Contains(gotDel, "-old doc line") || !strings.Contains(gotDel, "     return 0") {
+		t.Fatalf("keep-deleted-line should have restored src/app.py line, not README.md:\n%s", gotDel)
+	}
+}

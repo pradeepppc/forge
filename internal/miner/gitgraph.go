@@ -57,7 +57,8 @@ type FeatureTier struct {
 	TaskID            string            `json:"task_id"`
 	Tier              int               `json:"tier"` // 1 = easiest (final CL), higher = full multi-CL feature
 	CommitCount       int               `json:"commit_count"`
-	BaseCommits       map[string]string `json:"base_commits"`        // repo -> parent SHA before tier start
+	BaseTimestamp     time.Time         `json:"base_timestamp"`
+	BaseCommits       map[string]string `json:"base_commits"`        // repo -> parent SHA (or nearest historical SHA for untouched repos)
 	TargetCommits     map[string]string `json:"target_commits"`      // repo -> final SHA of tier
 	CodeOraclePatches map[string]string `json:"code_oracle_patches"` // repo -> code-only unified diff
 	TestPatches       map[string]string `json:"test_patches"`        // repo -> test-only unified diff
@@ -429,12 +430,34 @@ func materializeWindow(
 
 	metrics := AnalyzePatches(codePatches)
 	taskID := joinSlugWithSuffix(cluster.ID, fmt.Sprintf("tier-%d", tier))
+	baseTS := cls[0].Timestamp
+
+	// Pin every untouched repo in repoDirs to its nearest historical commit at or before baseTS
+	// so multi-repo worlds never mix historical commits from one repo with HEAD from another.
+	allRepoNames := make([]string, 0, len(repoDirs))
+	for r := range repoDirs {
+		allRepoNames = append(allRepoNames, r)
+	}
+	sort.Strings(allRepoNames)
+	for _, r := range allRepoNames {
+		if _, touched := baseCommits[r]; touched {
+			continue
+		}
+		sha, err := ResolveCommitAtOrBefore(ctx, repoDirs[r], baseTS)
+		if err != nil {
+			return FeatureTier{}, fmt.Errorf("resolve historical commit for untouched repo %q at %s: %w", r, baseTS.Format(time.RFC3339), err)
+		}
+		if sha != "" {
+			baseCommits[r] = sha
+		}
+	}
 
 	return FeatureTier{
 		ClusterID:         cluster.ID,
 		TaskID:            taskID,
 		Tier:              tier,
 		CommitCount:       len(cls),
+		BaseTimestamp:     baseTS,
 		BaseCommits:       baseCommits,
 		TargetCommits:     targetCommits,
 		CodeOraclePatches: codePatches,
@@ -442,6 +465,45 @@ func materializeWindow(
 		Metrics:           metrics,
 		InstructionMD:     buildFeatureTierInstruction(cluster, tier, cls, repos),
 	}, nil
+}
+
+// ResolveCommitAtOrBefore returns the newest first-parent commit SHA in repoDir with author timestamp <= ts.
+// Using author timestamp (%at) keeps alignment consistent with ScanRepoCommits even across rebases.
+// If no commit predates ts (e.g. shallow clone or repo created later), it returns the oldest reachable commit.
+func ResolveCommitAtOrBefore(ctx context.Context, repoDir string, ts time.Time) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	out, err := runGit(ctx, repoDir, "log", "--first-parent", "--format=%H %at", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	cutoff := ts.Unix()
+	var bestSHA string
+	var bestTS int64
+	hasBest := false
+	var oldestSHA string
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		sha := fields[0]
+		oldestSHA = sha
+		unixSec, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		if unixSec <= cutoff && (!hasBest || unixSec > bestTS) {
+			bestSHA = sha
+			bestTS = unixSec
+			hasBest = true
+		}
+	}
+	if hasBest {
+		return bestSHA, nil
+	}
+	return oldestSHA, nil
 }
 
 func buildFeatureTierInstruction(cluster FeatureCluster, tier int, cls []CommitNode, repos []string) string {

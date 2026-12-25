@@ -111,11 +111,32 @@ func (b *DockerBackend) Start(ctx context.Context, opts StartOptions) (Instance,
 		}
 		inst.stagingDir = stageDir
 
+		repoBaseCommits := make(map[string]string, len(opts.World.Spec.Repos))
+		for _, r := range opts.World.Spec.Repos {
+			repoBaseCommits[r.Name] = strings.TrimSpace(r.BaseCommit)
+		}
+
 		for _, name := range sortedMapKeys(opts.RepoSourceDirs) {
 			src := opts.RepoSourceDirs[name]
 			dst := filepath.Join(stageDir, name)
 			if err := copyDir(src, dst); err != nil {
 				return cleanupOnErr(fmt.Errorf("stage repo %s: %w", name, err))
+			}
+			// Check out the world's declared base_commit (when pinned to a specific commit/ref != HEAD)
+			// so historical tasks and git-mined CL-ladder worlds start at the exact historical base.
+			// Skip when SkipBasePatches is set (pre-faulted repos from MaterializeFault are already at their broken base).
+			if !opts.SkipBasePatches {
+				if baseCommit := repoBaseCommits[name]; baseCommit != "" && baseCommit != "HEAD" {
+					gitInfo, gitErr := os.Stat(filepath.Join(dst, ".git"))
+					if gitErr == nil {
+						if !gitInfo.IsDir() {
+							return cleanupOnErr(fmt.Errorf("repo %s has non-directory .git file (worktree/submodule pointers are unsupported for host checkout)", name))
+						}
+						if err := b.checkoutBaseCommitHost(ctx, dst, baseCommit); err != nil {
+							return cleanupOnErr(fmt.Errorf("checkout base_commit %s for repo %s: %w", baseCommit, name, err))
+						}
+					}
+				}
 			}
 			// If the world has base_patches/<repo>.patch (HEAD fault injection), apply & commit it
 			// into the staged copy and record refs/forge/base so ExtractDiffs diffs against the broken base.
@@ -343,28 +364,65 @@ func (b *DockerBackend) Fork(ctx context.Context, opts StartOptions, count int) 
 	return instances, nil
 }
 
+func (b *DockerBackend) checkoutBaseCommitHost(ctx context.Context, repoDir, baseCommit string) error {
+	if strings.HasPrefix(baseCommit, "-") || strings.ContainsAny(baseCommit, "\r\n\x00") {
+		return fmt.Errorf("invalid base_commit %q", baseCommit)
+	}
+	baseGit := []string{
+		"-C", repoDir,
+		"-c", "safe.directory=*",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.pager=cat",
+	}
+	for _, sub := range [][]string{
+		{"checkout", "--force", "--detach", baseCommit, "--"},
+		{"clean", "-fdx"},
+		{"update-ref", "refs/forge/base", "HEAD"},
+	} {
+		gitArgs := append(append([]string(nil), baseGit...), sub...)
+		r, err := b.runner().Run(ctx, nil, "git", gitArgs...)
+		if err != nil {
+			return err
+		}
+		if r.ExitCode != 0 {
+			return fmt.Errorf("git %s exited %d: %s", strings.Join(sub, " "), r.ExitCode, strings.TrimSpace(string(r.Stderr)))
+		}
+	}
+	return nil
+}
+
 func (b *DockerBackend) applyBasePatchHost(ctx context.Context, repoDir string, patchBytes []byte) error {
 	if err := validatePatchDiff(patchBytes); err != nil {
 		return err
 	}
-	res, err := b.runner().Run(ctx, patchBytes, "git", "-C", repoDir, "-c", "safe.directory=*", "apply", "--binary", "--whitespace=nowarn", "-")
+	baseGit := []string{
+		"-C", repoDir,
+		"-c", "safe.directory=*",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.pager=cat",
+	}
+	applyArgs := append(append([]string(nil), baseGit...), "apply", "--binary", "--whitespace=nowarn", "-")
+	res, err := b.runner().Run(ctx, patchBytes, "git", applyArgs...)
 	if err != nil {
 		return err
 	}
 	if res.ExitCode != 0 {
 		return fmt.Errorf("git apply exited %d: %s", res.ExitCode, strings.TrimSpace(string(res.Stderr)))
 	}
-	for _, gitArgs := range [][]string{
-		{"-C", repoDir, "-c", "safe.directory=*", "add", "-A"},
-		{"-C", repoDir, "-c", "safe.directory=*", "-c", "user.name=forge", "-c", "user.email=forge@local", "commit", "--no-gpg-sign", "-m", "forge: apply base_patch"},
-		{"-C", repoDir, "-c", "safe.directory=*", "update-ref", "refs/forge/base", "HEAD"},
+	for _, sub := range [][]string{
+		{"add", "-A"},
+		{"-c", "user.name=forge", "-c", "user.email=forge@local", "commit", "--no-verify", "--no-gpg-sign", "-m", "forge: apply base_patch"},
+		{"update-ref", "refs/forge/base", "HEAD"},
 	} {
+		gitArgs := append(append([]string(nil), baseGit...), sub...)
 		r, err := b.runner().Run(ctx, nil, "git", gitArgs...)
 		if err != nil {
 			return err
 		}
 		if r.ExitCode != 0 {
-			return fmt.Errorf("git %s exited %d: %s", strings.Join(gitArgs, " "), r.ExitCode, strings.TrimSpace(string(r.Stderr)))
+			return fmt.Errorf("git %s exited %d: %s", strings.Join(sub, " "), r.ExitCode, strings.TrimSpace(string(r.Stderr)))
 		}
 	}
 	return nil

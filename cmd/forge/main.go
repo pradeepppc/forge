@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -470,6 +471,11 @@ func runMineGit(ctx context.Context, args []string) error {
 	minFiles := fs.Int("min-files", 1, "minimum distinct code files per tier")
 	minRepos := fs.Int("min-repos", 1, "minimum distinct repos per tier")
 	maxClusters := fs.Int("max-clusters", 10, "maximum feature clusters to materialize")
+	admit := fs.Bool("admit", false, "run each candidate tier through the 4-stage Docker Admission Gate before publishing")
+	image := fs.String("image", "", "override workspace container image (used with --admit)")
+	user := fs.String("user", "", "optional container user uid:gid (used with --admit)")
+	detRuns := fs.Int("determinism-runs", 2, "consecutive oracle passes required by --admit (>= 2)")
+	skipMutants := fs.Bool("skip-mutations", false, "skip Control 4 mutation gate during --admit")
 	jsonOut := fs.Bool("json", false, "output JSON summary")
 	repos := kvMapFlag{}
 	fs.Var(repos, "repo", "map local git repo directory: --repo name=/path (repeatable, required)")
@@ -488,6 +494,9 @@ func runMineGit(ctx context.Context, args []string) error {
 	}
 	if *maxCommits <= 0 || *minCommits <= 0 || *maxClusters <= 0 || *authorWindowHrs < 0 || *maxSpanDays < 0 || *minLines < 0 || *maxLines < 0 || *minFiles < 0 || *minRepos < 0 {
 		return fmt.Errorf("numeric flags must be positive (and thresholds/window >= 0)")
+	}
+	if *admit && *detRuns < 2 {
+		return fmt.Errorf("--determinism-runs (%d) must be >= 2 when --admit is enabled", *detRuns)
 	}
 	if *maxSpanDays > 36500 {
 		return fmt.Errorf("--max-span-days (%d) must be <= 36500", *maxSpanDays)
@@ -543,7 +552,29 @@ func runMineGit(ctx context.Context, args []string) error {
 		return fmt.Errorf("create outDir: %w", err)
 	}
 
-	var emitted []miner.FeatureTier
+	var gateVerifier *verifier.Verifier
+	if *admit {
+		gateVerifier = verifier.New(sandbox.NewDockerBackend())
+		gateVerifier.BaseStartOpts = sandbox.StartOptions{
+			Image:          *image,
+			User:           *user,
+			RepoSourceDirs: maps.Clone(repos),
+		}
+	}
+
+	type gitRejection struct {
+		TaskID  string                    `json:"task_id"`
+		Tier    int                       `json:"tier"`
+		Reasons []string                  `json:"reasons"`
+		Report  *verifier.AdmissionReport `json:"admission,omitempty"`
+	}
+	type gitEmission struct {
+		miner.FeatureTier
+		Admission *verifier.AdmissionReport `json:"admission,omitempty"`
+	}
+
+	var emitted []gitEmission
+	var rejected []gitRejection
 	emittedClusters := 0
 	for _, cl := range clusters {
 		if emittedClusters >= *maxClusters {
@@ -584,13 +615,55 @@ func runMineGit(ctx context.Context, args []string) error {
 					return fmt.Errorf("emit test_patches for %s: %w", ft.TaskID, err)
 				}
 			}
+
+			var admReport *verifier.AdmissionReport
+			if gateVerifier != nil {
+				loaded, loadErr := world.LoadDir(stageDir)
+				if loadErr != nil {
+					_ = os.RemoveAll(stageParent)
+					rejected = append(rejected, gitRejection{
+						TaskID:  ft.TaskID,
+						Tier:    ft.Tier,
+						Reasons: []string{fmt.Sprintf("load staged world: %v", loadErr)},
+					})
+					continue
+				}
+				rep, gateErr := gateVerifier.RunAdmissionGate(ctx, loaded, verifier.AdmissionOptions{
+					DeterminismRuns:  *detRuns,
+					SkipMutationGate: *skipMutants,
+				})
+				if gateErr != nil {
+					_ = os.RemoveAll(stageParent)
+					if ctx.Err() != nil {
+						return fmt.Errorf("admission gate aborted for %s: %w", ft.TaskID, gateErr)
+					}
+					rejected = append(rejected, gitRejection{
+						TaskID:  ft.TaskID,
+						Tier:    ft.Tier,
+						Reasons: []string{fmt.Sprintf("admission error: %v", gateErr)},
+					})
+					continue
+				}
+				if !rep.Admitted {
+					_ = os.RemoveAll(stageParent)
+					rejected = append(rejected, gitRejection{
+						TaskID:  ft.TaskID,
+						Tier:    ft.Tier,
+						Reasons: rep.FailureReasons,
+						Report:  &rep,
+					})
+					continue
+				}
+				admReport = &rep
+			}
+
 			if err := os.Rename(stageDir, dest); err != nil {
 				_ = os.RemoveAll(stageParent)
 				return fmt.Errorf("publish %s: %w", ft.TaskID, err)
 			}
 			_ = os.RemoveAll(stageParent)
 
-			emitted = append(emitted, ft)
+			emitted = append(emitted, gitEmission{FeatureTier: ft, Admission: admReport})
 			clusterEmitted = true
 		}
 		if clusterEmitted {
@@ -605,14 +678,20 @@ func runMineGit(ctx context.Context, args []string) error {
 			"commits_scanned": len(allCommits),
 			"clusters_found":  len(clusters),
 			"tiers_emitted":   len(emitted),
+			"tiers_rejected":  len(rejected),
 			"tiers":           emitted,
+			"rejected":        rejected,
 		})
 	}
-	fmt.Printf("MINED-GIT: commits=%d clusters=%d tiers_emitted=%d out=%s\n",
-		len(allCommits), len(clusters), len(emitted), *outDir)
-	for _, ft := range emitted {
+	fmt.Printf("MINED-GIT: commits=%d clusters=%d tiers_emitted=%d tiers_rejected=%d out=%s\n",
+		len(allCommits), len(clusters), len(emitted), len(rejected), *outDir)
+	for _, em := range emitted {
 		fmt.Printf("  + TIER %d %-45s (lines=%d files=%d repos=%d cls=%d)\n",
-			ft.Tier, ft.TaskID, ft.Metrics.ChangedLines, ft.Metrics.FilesTouched, ft.Metrics.ReposTouched, ft.CommitCount)
+			em.Tier, em.TaskID, em.Metrics.ChangedLines, em.Metrics.FilesTouched, em.Metrics.ReposTouched, em.CommitCount)
+	}
+	for _, rj := range rejected {
+		fmt.Printf("  - TIER %d %-45s REJECTED: %s\n",
+			rj.Tier, rj.TaskID, strings.Join(rj.Reasons, "; "))
 	}
 	return nil
 }

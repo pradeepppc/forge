@@ -123,9 +123,25 @@ func restoreOneDeletedLine(diff []byte) ([]byte, bool) {
 	lines := strings.Split(string(diff), "\n")
 	hunkIdx := -1
 	inHunk := false
+	currentFile := ""
 
 	for i, line := range lines {
 		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			inHunk = false
+			hunkIdx = -1
+			currentFile = ""
+			continue
+		case !inHunk && strings.HasPrefix(line, "--- "):
+			if p := parseMutantHeaderPath(strings.TrimPrefix(line, "--- "), "a/"); p != "" {
+				currentFile = p
+			}
+			continue
+		case !inHunk && strings.HasPrefix(line, "+++ "):
+			if p := parseMutantHeaderPath(strings.TrimPrefix(line, "+++ "), "b/"); p != "" {
+				currentFile = p
+			}
+			continue
 		case strings.HasPrefix(line, "@@ "):
 			hunkIdx = i
 			inHunk = true
@@ -135,7 +151,7 @@ func restoreOneDeletedLine(diff []byte) ([]byte, bool) {
 			hunkIdx = -1
 			continue
 		}
-		if !inHunk || hunkIdx < 0 || !strings.HasPrefix(line, "-") || strings.HasPrefix(line, "---") {
+		if !inHunk || hunkIdx < 0 || isNonCodeFile(currentFile) || !strings.HasPrefix(line, "-") || strings.HasPrefix(line, "---") {
 			continue
 		}
 		body := strings.TrimSuffix(line[1:], "\r")
@@ -173,9 +189,17 @@ func transformUnifiedDiffAddedLines(diff []byte, transform func(string) (string,
 	lines := strings.Split(string(diff), "\n")
 	changed := false
 	inHunk := false
+	currentFile := ""
 
 	for i, line := range lines {
 		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			inHunk = false
+			currentFile = ""
+			continue
+		case !inHunk && strings.HasPrefix(line, "+++ "):
+			currentFile = parseMutantHeaderPath(strings.TrimPrefix(line, "+++ "), "b/")
+			continue
 		case strings.HasPrefix(line, "@@ "):
 			inHunk = true
 			continue
@@ -183,7 +207,7 @@ func transformUnifiedDiffAddedLines(diff []byte, transform func(string) (string,
 			inHunk = false
 			continue
 		}
-		if !inHunk || !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++") {
+		if !inHunk || isNonCodeFile(currentFile) || !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++") {
 			continue
 		}
 		rawBody := line[1:]
@@ -205,6 +229,41 @@ func transformUnifiedDiffAddedLines(diff []byte, transform func(string) (string,
 		return diff, false
 	}
 	return []byte(strings.Join(lines, "\n")), true
+}
+
+func parseMutantHeaderPath(raw, prefix string) string {
+	p := strings.TrimSpace(raw)
+	if tab := strings.IndexByte(p, '\t'); tab >= 0 {
+		p = p[:tab]
+	}
+	p = strings.Trim(p, "\"")
+	if p == "/dev/null" {
+		return ""
+	}
+	return strings.TrimPrefix(p, prefix)
+}
+
+func isNonCodeFile(relPath string) bool {
+	if relPath == "" {
+		return false
+	}
+	lower := strings.ToLower(relPath)
+	base := lower
+	if idx := strings.LastIndexByte(lower, '/'); idx >= 0 {
+		base = lower[idx+1:]
+	}
+	for _, ext := range []string{".md", ".rst", ".txt", ".adoc", ".png", ".jpg", ".svg", ".pdf", ".lock"} {
+		if strings.HasSuffix(base, ext) {
+			return true
+		}
+	}
+	switch base {
+	case "license", "copying", "changelog", "readme", "notice", "authors",
+		".gitignore", ".gitattributes", ".editorconfig", ".flake8", ".pre-commit-config.yaml",
+		".bumpversion.cfg", "zizmor.yaml":
+		return true
+	}
+	return strings.HasPrefix(lower, ".github/")
 }
 
 func isNonHunkHeader(line string) bool {
