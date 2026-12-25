@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/pradeepppc/forge/internal/curriculum"
+	"github.com/pradeepppc/forge/internal/exporter"
 	"github.com/pradeepppc/forge/internal/miner"
 	"github.com/pradeepppc/forge/internal/sandbox"
 	"github.com/pradeepppc/forge/internal/server"
@@ -71,6 +72,11 @@ func main() {
 		}
 	case "daemon":
 		if err := runDaemon(ctx, os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	case "export":
+		if err := runExport(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
@@ -379,6 +385,47 @@ func runDaemon(ctx context.Context, args []string) error {
 	return d.ServeUnix(ctx, *socketPath)
 }
 
+func runExport(args []string) error {
+	fs := flag.NewFlagSet("export", flag.ContinueOnError)
+	format := fs.String("format", "harbor", "export format (harbor)")
+	outDir := fs.String("out", "", "destination directory for exported task (required)")
+	image := fs.String("image", "ubuntu:24.04", "base Docker image for exported environment/Dockerfile")
+	force := fs.Bool("force", false, "overwrite --out if it already exists")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if strings.TrimSpace(*outDir) == "" {
+		return fmt.Errorf("--out <dir> is required")
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: forge export --format harbor --out <dir> [--image ubuntu:24.04] [--force] <world-dir>")
+	}
+	if strings.ToLower(strings.TrimSpace(*format)) != "harbor" {
+		return fmt.Errorf("unsupported export format %q (supported: harbor)", *format)
+	}
+
+	loaded, err := world.LoadDir(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if len(loaded.Spec.Services) > 0 || len(loaded.Spec.Stubs) > 0 {
+		fmt.Fprintf(os.Stderr, "warning: world %q declares %d service(s) and %d stub(s); add environment/docker-compose.yaml to run them in Harbor\n",
+			loaded.Spec.World.ID, len(loaded.Spec.Services), len(loaded.Spec.Stubs))
+	}
+	if err := exporter.ExportHarbor(loaded, *outDir, exporter.HarborOptions{
+		BaseImage: *image,
+		Force:     *force,
+	}); err != nil {
+		return err
+	}
+	fmt.Printf("EXPORTED (harbor): %s -> %s\n", loaded.Spec.World.ID, *outDir)
+	return nil
+}
+
 func printUsage() {
 	fmt.Println(`forge - Deterministic, multi-repo RL environment runtime & verifier
 
@@ -386,6 +433,7 @@ Usage:
   forge validate <world-dir>        Validate a world directory (world.toml, instruction.md, tests/)
   forge verify [flags] <world-dir>  Run the 4-stage Admission Gate (no-op, oracle, determinism, mutants)
   forge mine [flags]                Mine verified RL worlds from OTLP traces (llm, deterministic, or file proposer)
+  forge export [flags] <world-dir>  Export a Forge world to Harbor task format
   forge daemon [flags]              Start the Unix-socket RL EnvPool daemon for Python trainers
   forge version                     Print forge version
   forge help                        Show this help message`)
