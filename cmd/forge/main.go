@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/pradeepppc/forge/internal/miner"
 	"github.com/pradeepppc/forge/internal/sandbox"
 	"github.com/pradeepppc/forge/internal/verifier"
 	"github.com/pradeepppc/forge/internal/world"
@@ -20,14 +21,14 @@ const version = "0.1.0-dev"
 
 var errAdmissionRejected = errors.New("world rejected by admission gate")
 
-type repoMapFlag map[string]string
+type kvMapFlag map[string]string
 
-func (r repoMapFlag) String() string { return "" }
+func (r kvMapFlag) String() string { return "" }
 
-func (r repoMapFlag) Set(val string) error {
+func (r kvMapFlag) Set(val string) error {
 	parts := strings.SplitN(val, "=", 2)
 	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
-		return fmt.Errorf("expected --repo name=/path/to/repo, got %q", val)
+		return fmt.Errorf("expected key=value, got %q", val)
 	}
 	r[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
 	return nil
@@ -59,6 +60,11 @@ func main() {
 			if !errors.Is(err, errAdmissionRejected) {
 				fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			}
+			os.Exit(1)
+		}
+	case "mine":
+		if err := runMine(ctx, os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
 	case "help", "-h", "--help":
@@ -97,7 +103,7 @@ func runVerify(ctx context.Context, args []string) error {
 	maxMutants := fs.Int("max-mutants", 3, "maximum generated mutants to evaluate")
 	skipMut := fs.Bool("skip-mutations", false, "skip mutation gate (not recommended)")
 	jsonOut := fs.Bool("json", false, "output JSON admission report")
-	repos := repoMapFlag{}
+	repos := kvMapFlag{}
 	fs.Var(repos, "repo", "map local repo directory: --repo name=/path (repeatable)")
 
 	if err := fs.Parse(args); err != nil {
@@ -165,12 +171,128 @@ func runVerify(ctx context.Context, args []string) error {
 	return nil
 }
 
+func runMine(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("mine", flag.ContinueOnError)
+	tracePath := fs.String("trace", "", "path to OTLP JSON trace file (required)")
+	templatePath := fs.String("template", "", "path to base world.toml template (required)")
+	testsDir := fs.String("tests", "", "path to verifier tests/ directory (required)")
+	fixturesDir := fs.String("fixtures", "", "optional path to fixtures/ directory")
+	outDir := fs.String("out", "", "output directory for admitted worlds (required)")
+	baseURL := fs.String("base-url", "https://api.openai.com/v1", "OpenAI-compatible LLM base URL")
+	model := fs.String("model", "gpt-4o", "offline proposer model name")
+	image := fs.String("image", "ubuntu:24.04", "workspace container image for admission gate")
+	user := fs.String("user", "", "workspace container user/uid (e.g. 1000:1000)")
+	maxTasks := fs.Int("max-tasks", 10, "maximum number of admitted worlds to emit")
+	maxPerSlice := fs.Int("max-per-slice", 2, "maximum candidate tasks proposed per traced slice")
+	skipGate := fs.Bool("skip-admission", false, "skip admission gate (dry-run only; not for RL)")
+	jsonOut := fs.Bool("json", false, "output JSON mine report")
+	repos := kvMapFlag{}
+	fs.Var(repos, "repo", "map local repo directory: --repo name=/path (repeatable)")
+	svcMap := kvMapFlag{}
+	fs.Var(svcMap, "service-repo", "map OTel service.name to repo name: --service-repo svc=repo (repeatable)")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if strings.TrimSpace(*tracePath) == "" || strings.TrimSpace(*templatePath) == "" || strings.TrimSpace(*testsDir) == "" || strings.TrimSpace(*outDir) == "" {
+		return fmt.Errorf("usage: forge mine --trace <otlp.json> --template <world.toml> --tests <dir> --out <dir> [flags]")
+	}
+	if *maxTasks <= 0 {
+		return fmt.Errorf("--max-tasks must be > 0 (got %d)", *maxTasks)
+	}
+	if *maxPerSlice <= 0 {
+		return fmt.Errorf("--max-per-slice must be > 0 (got %d)", *maxPerSlice)
+	}
+
+	traceBytes, err := os.ReadFile(*tracePath)
+	if err != nil {
+		return fmt.Errorf("read trace file: %w", err)
+	}
+	slices, err := miner.ParseOTLPJSON(traceBytes, svcMap)
+	if err != nil {
+		return err
+	}
+
+	baseSpec, err := world.LoadFile(*templatePath)
+	if err != nil {
+		return fmt.Errorf("load template world.toml: %w", err)
+	}
+
+	apiKey := os.Getenv("FORGE_LLM_API_KEY")
+	if apiKey == "" {
+		apiKey = os.Getenv("OPENAI_API_KEY")
+	}
+	if apiKey == "" && strings.Contains(*baseURL, "api.openai.com") {
+		return fmt.Errorf("FORGE_LLM_API_KEY or OPENAI_API_KEY must be set when using %s", *baseURL)
+	}
+
+	v := verifier.New(sandbox.NewDockerBackend())
+	v.BaseStartOpts = sandbox.StartOptions{
+		Image:          *image,
+		User:           *user,
+		RepoSourceDirs: repos,
+	}
+
+	m := &miner.Miner{
+		Proposer: &miner.OpenAICompatibleProposer{
+			BaseURL: *baseURL,
+			APIKey:  apiKey,
+			Model:   *model,
+		},
+		Verifier: v,
+	}
+
+	report, err := m.Mine(ctx, slices, miner.MineConfig{
+		BaseWorldSpec:     *baseSpec,
+		TestsDir:          *testsDir,
+		FixturesDir:       *fixturesDir,
+		RepoDirs:          repos,
+		OutputDir:         *outDir,
+		MaxTasks:          *maxTasks,
+		MaxPerSlice:       *maxPerSlice,
+		SkipAdmissionGate: *skipGate,
+	})
+	if err != nil {
+		return err
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(report); err != nil {
+			return fmt.Errorf("encode json report: %w", err)
+		}
+	} else {
+		fmt.Printf("MINED: slices=%d candidates=%d admitted=%d skipped=%d proposer_errors=%d out=%s\n",
+			report.TotalSlices, report.TotalCandidates, report.AdmittedCount, report.SkippedCount, report.ProposerErrors, *outDir)
+		for _, o := range report.Outcomes {
+			label := o.TaskID
+			if label == "" {
+				label = o.SliceID
+			}
+			if o.Admitted {
+				fmt.Printf("  + ADMITTED %s -> %s\n", label, o.WorldDir)
+			} else {
+				fmt.Printf("  - SKIPPED  %s (%s)\n", label, o.SkippedReason)
+			}
+		}
+	}
+	return nil
+}
+
 func printUsage() {
 	fmt.Println(`forge - Deterministic, multi-repo RL environment runtime & verifier
 
 Usage:
   forge validate <world-dir>        Validate a world directory (world.toml, instruction.md, tests/)
   forge verify [flags] <world-dir>  Run the 4-stage Admission Gate (no-op, oracle, determinism, mutants)
+  forge mine [flags]                Mine verified RL worlds from OTLP traces + offline LLM proposer
   forge version                     Print forge version
   forge help                        Show this help message`)
 }
