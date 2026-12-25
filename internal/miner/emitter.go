@@ -25,6 +25,8 @@ type MineConfig struct {
 	OutputDir         string
 	MaxTasks          int
 	MaxPerSlice       int
+	Mode              ProposalMode
+	Complexity        ComplexityPolicy
 	AdmissionOpts     verifier.AdmissionOptions
 	SkipAdmissionGate bool
 }
@@ -36,6 +38,7 @@ type CandidateOutcome struct {
 	Admitted      bool                      `json:"admitted"`
 	WorldDir      string                    `json:"world_dir,omitempty"`
 	SkippedReason string                    `json:"skipped_reason,omitempty"`
+	Metrics       *PatchMetrics             `json:"metrics,omitempty"`
 	Admission     *verifier.AdmissionReport `json:"admission,omitempty"`
 }
 
@@ -116,6 +119,7 @@ func (m *Miner) Mine(ctx context.Context, slices []FeatureSlice, cfg MineConfig)
 			Slice:       slice,
 			RepoFiles:   fileCtx,
 			MaxProposed: maxPerSlice,
+			Mode:        cfg.Mode,
 		})
 		if err != nil {
 			if ctx.Err() != nil {
@@ -217,7 +221,7 @@ func (m *Miner) processCandidate(
 	}()
 
 	stageDir := filepath.Join(stageParent, taskID)
-	candSpec := cloneWorldSpec(cfg.BaseWorldSpec)
+	candSpec := CloneWorldSpec(cfg.BaseWorldSpec)
 	candSpec.World.ID = taskID
 
 	oraclePatches := cand.OraclePatches
@@ -246,6 +250,17 @@ func (m *Miner) processCandidate(
 		}
 	}
 
+	// Enforce minimum complexity gate BEFORE spinning up expensive Admission Gate containers.
+	metrics, compErr := CheckComplexity(oraclePatches, cfg.Complexity)
+	if compErr != nil {
+		return CandidateOutcome{
+			TaskID:        taskID,
+			SliceID:       sliceID,
+			SkippedReason: fmt.Sprintf("complexity_too_low: %v", compErr),
+			Metrics:       &metrics,
+		}, nil
+	}
+
 	if err := EmitWorldDir(stageDir, candSpec, cand.InstructionMD, cfg.TestsDir, cfg.FixturesDir, oraclePatches); err != nil {
 		return CandidateOutcome{
 			TaskID:        taskID,
@@ -254,11 +269,12 @@ func (m *Miner) processCandidate(
 		}, nil
 	}
 	if len(faultPatches) > 0 {
-		if err := writePatchMap(filepath.Join(stageDir, "base_patches"), faultPatches, knownRepos); err != nil {
+		if err := WritePatchMap(filepath.Join(stageDir, "base_patches"), faultPatches, knownRepos); err != nil {
 			return CandidateOutcome{
 				TaskID:        taskID,
 				SliceID:       sliceID,
 				SkippedReason: fmt.Sprintf("emit_base_patches_error: %v", err),
+				Metrics:       &metrics,
 			}, nil
 		}
 	}
@@ -293,6 +309,7 @@ func (m *Miner) processCandidate(
 				TaskID:        taskID,
 				SliceID:       sliceID,
 				SkippedReason: fmt.Sprintf("admission_infra_error: %v", err),
+				Metrics:       &metrics,
 			}, nil
 		}
 		admReport = &adm
@@ -301,6 +318,7 @@ func (m *Miner) processCandidate(
 				TaskID:        taskID,
 				SliceID:       sliceID,
 				SkippedReason: "admission_failed: " + strings.Join(adm.FailureReasons, "; "),
+				Metrics:       &metrics,
 				Admission:     admReport,
 			}, nil
 		}
@@ -315,13 +333,14 @@ func (m *Miner) processCandidate(
 		SliceID:   sliceID,
 		Admitted:  true,
 		WorldDir:  finalDir,
+		Metrics:   &metrics,
 		Admission: admReport,
 	}, nil
 }
 
 // EmitWorldDir writes a complete, validated Forge world directory (world.toml, instruction.md, tests/, solution/).
 func EmitWorldDir(destDir string, spec world.WorldSpec, instructionMD, testsSrcDir, fixturesSrcDir string, oraclePatches map[string]string) error {
-	spec = cloneWorldSpec(spec)
+	spec = CloneWorldSpec(spec)
 	spec.ApplyDefaults()
 	if err := spec.Validate(); err != nil {
 		return err
@@ -364,13 +383,14 @@ func EmitWorldDir(destDir string, spec world.WorldSpec, instructionMD, testsSrcD
 		}
 	}
 
-	if err := writePatchMap(filepath.Join(destDir, "solution"), oraclePatches, knownRepos); err != nil {
+	if err := WritePatchMap(filepath.Join(destDir, "solution"), oraclePatches, knownRepos); err != nil {
 		return err
 	}
 	return nil
 }
 
-func writePatchMap(dir string, patches map[string]string, knownRepos map[string]struct{}) error {
+// WritePatchMap writes non-empty <repo>.patch files into dir after validating every key against knownRepos.
+func WritePatchMap(dir string, patches map[string]string, knownRepos map[string]struct{}) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", dir, err)
 	}
@@ -394,7 +414,8 @@ func writePatchMap(dir string, patches map[string]string, knownRepos map[string]
 	return nil
 }
 
-func cloneWorldSpec(in world.WorldSpec) world.WorldSpec {
+// CloneWorldSpec returns a deep copy of a WorldSpec so callers can safely mutate Repos/Services/Deploy/Stages.
+func CloneWorldSpec(in world.WorldSpec) world.WorldSpec {
 	out := in
 	if in.Repos != nil {
 		out.Repos = make([]world.RepoSpec, len(in.Repos))

@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/pradeepppc/forge/internal/curriculum"
 	"github.com/pradeepppc/forge/internal/exporter"
@@ -67,6 +70,11 @@ func main() {
 		}
 	case "mine":
 		if err := runMine(ctx, os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	case "mine-git":
+		if err := runMineGit(ctx, os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
@@ -192,6 +200,10 @@ func runMine(ctx context.Context, args []string) error {
 	fixturesDir := fs.String("fixtures", "", "optional path to fixtures/ directory")
 	outDir := fs.String("out", "", "output directory for admitted worlds (required)")
 	proposerMode := fs.String("proposer", "llm", "task proposer: llm | deterministic | file")
+	proposalStyle := fs.String("mode", string(miner.ModeFeatureAblation), "proposal mode: feature-ablation | bug-fix | all")
+	minLines := fs.Int("min-lines", 0, "minimum changed lines required (complexity gate; e.g. 30 for frontier features)")
+	minFiles := fs.Int("min-files", 0, "minimum distinct files modified (complexity gate)")
+	minRepos := fs.Int("min-repos", 0, "minimum distinct repos modified (complexity gate)")
 	proposalsFile := fs.String("proposals", "", "path to static proposals JSON file (for --proposer file)")
 	baseURL := fs.String("base-url", "https://api.openai.com/v1", "OpenAI-compatible LLM base URL (for --proposer llm)")
 	model := fs.String("model", "gpt-4o", "offline proposer model name (for --proposer llm)")
@@ -223,6 +235,15 @@ func runMine(ctx context.Context, args []string) error {
 	}
 	if *maxPerSlice <= 0 {
 		return fmt.Errorf("--max-per-slice must be > 0 (got %d)", *maxPerSlice)
+	}
+	if *minLines < 0 || *minFiles < 0 || *minRepos < 0 {
+		return fmt.Errorf("--min-lines, --min-files, and --min-repos must be >= 0")
+	}
+	pMode := miner.ProposalMode(strings.ToLower(strings.TrimSpace(*proposalStyle)))
+	switch pMode {
+	case miner.ModeFeatureAblation, miner.ModeBugFix, miner.ModeAll:
+	default:
+		return fmt.Errorf("unknown --mode %q: must be feature-ablation, bug-fix, or all", *proposalStyle)
 	}
 
 	proposerExplicit := false
@@ -294,13 +315,19 @@ func runMine(ctx context.Context, args []string) error {
 	}
 
 	report, err := m.Mine(ctx, slices, miner.MineConfig{
-		BaseWorldSpec:     *baseSpec,
-		TestsDir:          *testsDir,
-		FixturesDir:       *fixturesDir,
-		RepoDirs:          repos,
-		OutputDir:         *outDir,
-		MaxTasks:          *maxTasks,
-		MaxPerSlice:       *maxPerSlice,
+		BaseWorldSpec: *baseSpec,
+		TestsDir:      *testsDir,
+		FixturesDir:   *fixturesDir,
+		RepoDirs:      repos,
+		OutputDir:     *outDir,
+		MaxTasks:      *maxTasks,
+		MaxPerSlice:   *maxPerSlice,
+		Mode:          pMode,
+		Complexity: miner.ComplexityPolicy{
+			MinChangedLines: *minLines,
+			MinFiles:        *minFiles,
+			MinRepos:        *minRepos,
+		},
 		SkipAdmissionGate: *skipGate,
 	})
 	if err != nil {
@@ -426,6 +453,160 @@ func runExport(args []string) error {
 	return nil
 }
 
+func runMineGit(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("mine-git", flag.ContinueOnError)
+	templatePath := fs.String("template", "", "path to base world.toml template (required)")
+	testsDir := fs.String("tests", "", "path to verifier tests/ directory (required)")
+	fixturesDir := fs.String("fixtures", "", "optional path to fixtures/ directory")
+	outDir := fs.String("out", "", "output directory for CL-ladder worlds (required)")
+	maxCommits := fs.Int("max-commits", 200, "maximum commits to scan per repo")
+	minCommits := fs.Int("min-commits", 2, "minimum commits per multi-CL feature cluster")
+	authorWindowHrs := fs.Int("author-window-hours", 72, "group same-author commits within N hours (0 = tickets only)")
+	requireCrossRepo := fs.Bool("cross-repo-only", false, "keep only feature clusters touching >= 2 repos")
+	requireTests := fs.Bool("require-tests", false, "keep only feature clusters containing test changes")
+	minLines := fs.Int("min-lines", 20, "minimum changed code lines per tier")
+	minFiles := fs.Int("min-files", 1, "minimum distinct code files per tier")
+	minRepos := fs.Int("min-repos", 1, "minimum distinct repos per tier")
+	maxClusters := fs.Int("max-clusters", 10, "maximum feature clusters to materialize")
+	jsonOut := fs.Bool("json", false, "output JSON summary")
+	repos := kvMapFlag{}
+	fs.Var(repos, "repo", "map local git repo directory: --repo name=/path (repeatable, required)")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if strings.TrimSpace(*templatePath) == "" || strings.TrimSpace(*testsDir) == "" || strings.TrimSpace(*outDir) == "" || len(repos) == 0 {
+		return fmt.Errorf("usage: forge mine-git --template <world.toml> --tests <dir> --out <dir> --repo name=/path [flags]")
+	}
+	if *maxCommits <= 0 || *minCommits <= 0 || *maxClusters <= 0 || *authorWindowHrs < 0 || *minLines < 0 || *minFiles < 0 || *minRepos < 0 {
+		return fmt.Errorf("numeric flags must be positive (and thresholds/window >= 0)")
+	}
+
+	baseSpec, err := world.LoadFile(*templatePath)
+	if err != nil {
+		return fmt.Errorf("load template world.toml: %w", err)
+	}
+
+	knownRepos := make(map[string]struct{}, len(baseSpec.Repos))
+	for _, r := range baseSpec.Repos {
+		knownRepos[r.Name] = struct{}{}
+	}
+	repoNames := make([]string, 0, len(repos))
+	for k := range repos {
+		if _, ok := knownRepos[k]; !ok {
+			return fmt.Errorf("--repo %q is not declared in template %s", k, *templatePath)
+		}
+		repoNames = append(repoNames, k)
+	}
+	sort.Strings(repoNames)
+
+	var allCommits []miner.CommitNode
+	for _, name := range repoNames {
+		nodes, err := miner.ScanRepoCommits(ctx, name, repos[name], *maxCommits)
+		if err != nil {
+			return err
+		}
+		allCommits = append(allCommits, nodes...)
+	}
+
+	clusters := miner.BuildFeatureClusters(allCommits, miner.ClusterOptions{
+		MinCommits:         *minCommits,
+		MaxCommitsPerRepo:  *maxCommits,
+		AuthorWindow:       time.Duration(*authorWindowHrs) * time.Hour,
+		RequireCrossRepo:   *requireCrossRepo,
+		RequireTestChanges: *requireTests,
+	})
+
+	policy := miner.ComplexityPolicy{
+		MinChangedLines: *minLines,
+		MinFiles:        *minFiles,
+		MinRepos:        *minRepos,
+	}
+
+	if err := os.MkdirAll(*outDir, 0o755); err != nil {
+		return fmt.Errorf("create outDir: %w", err)
+	}
+
+	var emitted []miner.FeatureTier
+	emittedClusters := 0
+	for _, cl := range clusters {
+		if emittedClusters >= *maxClusters {
+			break
+		}
+		tiers, err := miner.MaterializeClusterTiers(ctx, cl, repos, policy)
+		if err != nil {
+			return fmt.Errorf("materialize cluster %s: %w", cl.ID, err)
+		}
+		clusterEmitted := false
+		for _, ft := range tiers {
+			dest := filepath.Join(*outDir, ft.TaskID)
+			if _, statErr := os.Stat(dest); statErr == nil {
+				continue // do not silently overwrite an existing emitted world
+			}
+
+			spec := miner.CloneWorldSpec(*baseSpec)
+			spec.World.ID = ft.TaskID
+			spec.World.Tier = ft.Tier
+			for i := range spec.Repos {
+				if baseSHA, ok := ft.BaseCommits[spec.Repos[i].Name]; ok {
+					spec.Repos[i].BaseCommit = baseSHA
+				}
+			}
+
+			stageParent, err := os.MkdirTemp(*outDir, ".forge-git-tier-*")
+			if err != nil {
+				return fmt.Errorf("create staging dir: %w", err)
+			}
+			stageDir := filepath.Join(stageParent, ft.TaskID)
+			if err := miner.EmitWorldDir(stageDir, spec, ft.InstructionMD, *testsDir, *fixturesDir, ft.CodeOraclePatches); err != nil {
+				_ = os.RemoveAll(stageParent)
+				return fmt.Errorf("emit %s: %w", ft.TaskID, err)
+			}
+			if len(ft.TestPatches) > 0 {
+				if err := miner.WritePatchMap(filepath.Join(stageDir, "test_patches"), ft.TestPatches, knownRepos); err != nil {
+					_ = os.RemoveAll(stageParent)
+					return fmt.Errorf("emit test_patches for %s: %w", ft.TaskID, err)
+				}
+			}
+			if err := os.Rename(stageDir, dest); err != nil {
+				_ = os.RemoveAll(stageParent)
+				return fmt.Errorf("publish %s: %w", ft.TaskID, err)
+			}
+			_ = os.RemoveAll(stageParent)
+
+			emitted = append(emitted, ft)
+			clusterEmitted = true
+		}
+		if clusterEmitted {
+			emittedClusters++
+		}
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{
+			"commits_scanned": len(allCommits),
+			"clusters_found":  len(clusters),
+			"tiers_emitted":   len(emitted),
+			"tiers":           emitted,
+		})
+	}
+	fmt.Printf("MINED-GIT: commits=%d clusters=%d tiers_emitted=%d out=%s\n",
+		len(allCommits), len(clusters), len(emitted), *outDir)
+	for _, ft := range emitted {
+		fmt.Printf("  + TIER %d %-45s (lines=%d files=%d repos=%d cls=%d)\n",
+			ft.Tier, ft.TaskID, ft.Metrics.ChangedLines, ft.Metrics.FilesTouched, ft.Metrics.ReposTouched, ft.CommitCount)
+	}
+	return nil
+}
+
 func printUsage() {
 	fmt.Println(`forge - Deterministic, multi-repo RL environment runtime & verifier
 
@@ -433,6 +614,7 @@ Usage:
   forge validate <world-dir>        Validate a world directory (world.toml, instruction.md, tests/)
   forge verify [flags] <world-dir>  Run the 4-stage Admission Gate (no-op, oracle, determinism, mutants)
   forge mine [flags]                Mine verified RL worlds from OTLP traces (llm, deterministic, or file proposer)
+  forge mine-git [flags]            Mine multi-CL historical feature clusters & CL-ladder tiers from git repos
   forge export [flags] <world-dir>  Export a Forge world to Harbor task format
   forge daemon [flags]              Start the Unix-socket RL EnvPool daemon for Python trainers
   forge version                     Print forge version
