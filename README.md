@@ -7,47 +7,95 @@
 
 Forge is an open-source Go + Python framework built specifically for **RL training** (GRPO, PPO, tree-search RL) — not just static benchmarks:
 
-- **Zero LLM-as-a-judge at RL time:** Dense, multi-stage rewards (`compile → unit → deploy → live E2E`) parsed natively from `junit-xml`, `go-test-json`, `cargo-json`, `pytest-json`, and `binary` exit codes.
-- **Multi-repo & polyglot:** Supports single small repos and multi-service distributed systems (DBs, queues, replay stubs) across Go, Rust, Python, TypeScript, C/C++, and Java via a declarative `world.toml`.
-- **Anti-hack verification & 4-stage Admission Gate:** Agents never see `/tests` or `/solution`. Grading extracts only git diffs into a clean-room sandbox, and `forge verify` enforces `no-op`, `oracle`, `>= 2×` determinism, and an automated **mutation-test killer**.
-- **Works with OR without an LLM API key:** `forge mine` supports OTLP trace-guided mining via `--proposer deterministic` (zero LLM, \$0), `--proposer file` (static JSON), or `--proposer llm` (any OpenAI-compatible endpoint / local Ollama), materializing guaranteed-valid `base_patches/` + `solution/` oracle patches via real `git diff`.
-- **Built for RL throughput + Harbor interop:** Go core daemon (`forge daemon`) with online $0 < \text{pass@}k < 1$ frontier curriculum, zero-dependency Python SDK (`forge-rl`) over Unix sockets, and one-command **Harbor export** (`forge export --format harbor`).
+- **Zero LLM-as-a-judge at RL time:** Dense, multi-stage rewards (`compile → unit → deploy → integration/E2E`) parsed natively from `junit-xml`, `go-test-json`, `cargo-json`, `pytest-json`, and `binary` exit codes.
+- **Multi-repo & polyglot:** Supports single repos and multi-service distributed systems (DBs, queues, replay stubs) across Go, Rust, Python, TypeScript, C/C++, and Java via a declarative `world.toml`.
+- **Anti-hack verification & 4-stage Admission Gate:** Agents never see `/tests`, `/solution`, or `test_patches/`. Grading extracts diffs on the host into a clean-room sandbox, strips agent edits to test files by default, and `forge verify` enforces `no-op`, `oracle`, `>= 2×` determinism, and a code-only **mutation-test killer**.
+- **Two task-mining engines (with or without an LLM API key):**
+  - `forge mine-git --admit`: mines real multi-CL historical feature clusters & CL-ladder tiers directly from git history across $1\dots N$ repos, separating code patches (`solution/`) from hidden tests (`test_patches/`).
+  - `forge mine`: OTLP trace-guided feature-ablation mining via `--proposer llm` (OpenAI-compatible / Ollama), `--proposer file` (JSON proposals), or `--proposer deterministic` (\$0 smoke tests), with `--min-lines`/`--min-files`/`--min-repos` complexity gates.
+- **Built for RL throughput + Harbor interop:** Go core daemon (`forge daemon`) over Unix sockets with online $0 < \text{pass@}k < 1$ frontier curriculum, zero-dependency Python SDK (`forge-rl`), and one-command **Harbor export** (`forge export --format harbor`).
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full design.
 
 ---
 
-## Quickstart
+## Prerequisites
+
+- **Go 1.24+** (to build the `forge` CLI)
+- **Docker** (running locally; sandboxes run offline on `--internal` networks)
+- **Python 3.9+** (optional, for the `forge-rl` SDK)
+
+---
+
+## 2-Minute Quickstart (Self-Contained Runnable Example)
 
 ```bash
-# Build the CLI
+# 1. Build the CLI & install the zero-dependency Python SDK
 go build -o ./bin/forge ./cmd/forge
+pip install ./python
 
-# 1. Validate a world directory
-./bin/forge validate ./examples/single-repo-go
+# 2. Initialize the self-contained example git repo
+sh ./examples/hello-python/init_repo.sh /tmp/forge-hello-repo
 
-# 2. Mine worlds from OTLP traces (zero API key required with --proposer deterministic)
+# 3. Validate the world definition
+./bin/forge validate ./examples/hello-python
+
+# 4. Run the 4-stage Admission Gate live in Docker
+#    (no-op=0.40 partial credit, oracle=1.00 x2 determinism, 3/3 mutants killed)
+./bin/forge verify \
+  --repo ratelimit=/tmp/forge-hello-repo \
+  ./examples/hello-python
+
+# 5. Export to Harbor task format
+./bin/forge export --format harbor \
+  --out /tmp/harbor-hello \
+  ./examples/hello-python
+
+# 6. Start the RL EnvPool daemon & run a Python GRPO rollout loop
+./bin/forge daemon \
+  --worlds ./examples/hello-python \
+  --repo ratelimit=/tmp/forge-hello-repo \
+  --socket /tmp/forge.sock &
+python3 ./examples/grpo_loop.py
+```
+
+---
+
+## Mining Tasks from Real Repositories
+
+### Option A: Historical Multi-CL Feature Miner (`forge mine-git`, no LLM required)
+
+```bash
+./bin/forge mine-git \
+  --template ./path/to/world.toml \
+  --tests ./path/to/tests \
+  --repo repo-a=/path/to/repo-a \
+  --repo repo-b=/path/to/repo-b \
+  --out ./worlds/mined-git \
+  --min-commits 2 --min-lines 30 --min-files 2 \
+  --require-tests --admit
+```
+
+### Option B: OTLP Trace-Guided Feature-Ablation Miner (`forge mine`)
+
+```bash
 ./bin/forge mine \
-  --proposer deterministic \
+  --proposer llm --mode feature-ablation \
+  --min-lines 30 --min-files 2 \
   --trace ./examples/watermill-multi-repo/trace.otlp.json \
   --template ./examples/watermill-multi-repo/world.toml \
   --tests ./examples/watermill-multi-repo/tests \
+  --service-repo watermill-core=watermill \
+  --service-repo watermill-postgres=watermill-sql \
+  --service-repo watermill-nats=watermill-nats \
   --repo watermill=/path/to/watermill \
   --repo watermill-sql=/path/to/watermill-sql \
   --repo watermill-nats=/path/to/watermill-nats \
+  --image watermill-go:1.25 \
   --out ./worlds/watermill
-
-# 3. Run the 4-stage Admission Gate (no-op, oracle, 2x determinism, mutants)
-./bin/forge verify --repo watermill=/path/to/watermill ./worlds/watermill/<task-id>
-
-# 4. Export any verified world to Harbor task format
-./bin/forge export --format harbor --out ./harbor-tasks/<task-id> ./worlds/watermill/<task-id>
-
-# 5. Start the Unix-socket RL EnvPool daemon for Python GRPO/PPO trainers
-./bin/forge daemon --worlds ./worlds/watermill --socket /tmp/forge.sock
 ```
 
-See [examples/watermill-multi-repo/README.md](./examples/watermill-multi-repo/README.md) for a real 3-repo eventing + PostgreSQL + NATS walkthrough and [examples/grpo_loop.py](./examples/grpo_loop.py) for a minimal Python GRPO loop.
+See [examples/watermill-multi-repo/README.md](./examples/watermill-multi-repo/README.md) (including its pre-warmed `Dockerfile`) for the 3-repo eventing + PostgreSQL + NATS walkthrough and [examples/grpo_loop.py](./examples/grpo_loop.py) for the Python GRPO loop.
 
 ## License
 

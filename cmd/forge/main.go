@@ -118,7 +118,7 @@ func runValidate(dir string) error {
 
 func runVerify(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	image := fs.String("image", "ubuntu:24.04", "workspace container image")
+	image := fs.String("image", "", "workspace container image (overrides world.toml [world].image)")
 	user := fs.String("user", "", "workspace container user/uid (e.g. 1000:1000)")
 	detRuns := fs.Int("determinism-runs", 2, "number of consecutive oracle runs (>= 2)")
 	maxNoop := fs.Float64("max-noop-score", -1, "maximum allowed no-op score in [0, 1); default < 1.0")
@@ -208,7 +208,7 @@ func runMine(ctx context.Context, args []string) error {
 	proposalsFile := fs.String("proposals", "", "path to static proposals JSON file (for --proposer file)")
 	baseURL := fs.String("base-url", "https://api.openai.com/v1", "OpenAI-compatible LLM base URL (for --proposer llm)")
 	model := fs.String("model", "gpt-4o", "offline proposer model name (for --proposer llm)")
-	image := fs.String("image", "ubuntu:24.04", "workspace container image for admission gate")
+	image := fs.String("image", "", "workspace container image for admission gate (overrides world.toml [world].image)")
 	user := fs.String("user", "", "workspace container user/uid (e.g. 1000:1000)")
 	maxTasks := fs.Int("max-tasks", 10, "maximum number of admitted worlds to emit")
 	maxPerSlice := fs.Int("max-per-slice", 2, "maximum candidate tasks proposed per traced slice")
@@ -363,7 +363,7 @@ func runDaemon(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	worldsDir := fs.String("worlds", "", "directory containing verified world subdirectories (required)")
 	socketPath := fs.String("socket", "/tmp/forge.sock", "Unix domain socket path")
-	image := fs.String("image", "ubuntu:24.04", "workspace container image")
+	image := fs.String("image", "", "workspace container image (overrides world.toml [world].image)")
 	user := fs.String("user", "", "workspace container user/uid (e.g. 1000:1000)")
 	maxActive := fs.Int("max-active", 256, "maximum concurrent active sandboxes")
 	repos := kvMapFlag{}
@@ -417,7 +417,7 @@ func runExport(args []string) error {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	format := fs.String("format", "harbor", "export format (harbor)")
 	outDir := fs.String("out", "", "destination directory for exported task (required)")
-	image := fs.String("image", "ubuntu:24.04", "base Docker image for exported environment/Dockerfile")
+	image := fs.String("image", "", "base Docker image for exported environment/Dockerfile (overrides world.toml [world].image)")
 	force := fs.Bool("force", false, "overwrite --out if it already exists")
 
 	if err := fs.Parse(args); err != nil {

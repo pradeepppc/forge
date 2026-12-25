@@ -598,3 +598,67 @@ func TestGenerateMutants_SkipsNonCodeFiles(t *testing.T) {
 		t.Fatalf("keep-deleted-line should have restored src/app.py line, not README.md:\n%s", gotDel)
 	}
 }
+
+func TestVerifyPatches_StripsRepoResidentTestEditsByDefault(t *testing.T) {
+	// Even when a world has NO test_patches/, candidate diffs editing *_test.go must be stripped by default.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "world.toml"), []byte(`
+[world]
+id = "anti-hack-test-files"
+version = 1
+verification_tier = "gold"
+timeout_sec = 60
+
+[[repos]]
+name = "core"
+url = "https://example.com/core.git"
+base_commit = "HEAD"
+mount = "/workspace/core"
+
+[verifier]
+[[verifier.stages]]
+name = "unit"
+cmd = "go test ./..."
+parser = "binary"
+weight = 1.0
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "instruction.md"), []byte("fix bug"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "tests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w, err := world.LoadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var applied []sandbox.RepoPatch
+	backend := &fakeBackend{
+		newInst: func(_ int, _ sandbox.StartOptions) *fakeInstance {
+			return &fakeInstance{
+				applyFn: func(_ context.Context, patches []sandbox.RepoPatch) error {
+					applied = append(applied, patches...)
+					return nil
+				},
+			}
+		},
+	}
+
+	candDiff := "diff --git a/app.go b/app.go\n--- a/app.go\n+++ b/app.go\n@@ -1 +1 @@\n-old\n+new\n" +
+		"diff --git a/app_test.go b/app_test.go\n--- a/app_test.go\n+++ b/app_test.go\n@@ -1 +1 @@\n-t.Fatal()\n+t.Skip()\n"
+	res, err := New(backend).VerifyPatches(context.Background(), w, []sandbox.RepoPatch{
+		{RepoName: "core", Mount: "/workspace/core", Diff: []byte(candDiff)},
+	})
+	if err != nil {
+		t.Fatalf("VerifyPatches: %v", err)
+	}
+	if res.AppliedPatches != 1 || len(applied) != 1 {
+		t.Fatalf("expected 1 filtered patch applied, got res=%+v applied=%d", res, len(applied))
+	}
+	if strings.Contains(string(applied[0].Diff), "app_test.go") {
+		t.Fatalf("SECURITY VIOLATION: candidate test file edit survived into clean-room verifier:\n%s", string(applied[0].Diff))
+	}
+}

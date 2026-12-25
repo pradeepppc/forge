@@ -21,12 +21,13 @@ jobs:
         run: go vet ./...
       - name: Go test (with race detector)
         run: go test -race -v ./...
-      - name: Build CLI & validate/export example world
+      - name: Build CLI & validate/export example worlds
         run: |
           go build -o ./bin/forge ./cmd/forge
           ./bin/forge version
+          ./bin/forge validate ./examples/hello-python
           ./bin/forge validate ./examples/single-repo-go
-          ./bin/forge export --format harbor --out /tmp/harbor-smoke ./examples/single-repo-go
+          ./bin/forge export --format harbor --out /tmp/harbor-smoke ./examples/hello-python
 
   python:
     runs-on: ubuntu-latest
@@ -44,3 +45,18 @@ jobs:
         run: |
           pip install --no-deps ./python
           python -c "import forge_rl; print(forge_rl.__file__)"
+
+  docker-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Build forge CLI
+        run: go build -o ./bin/forge ./cmd/forge
+      - name: Pull python:3.12 & run live 4-stage Admission Gate on examples/hello-python
+        run: |
+          docker pull python:3.12
+          sh ./examples/hello-python/init_repo.sh /tmp/forge-hello-repo
+          ./bin/forge verify --repo ratelimit=/tmp/forge-hello-repo ./examples/hello-python

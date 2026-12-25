@@ -584,8 +584,16 @@ func (d *Daemon) handleDestroy(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// LoadWorldsFromDir loads all subdirectories under worldsDir that contain a valid world.toml.
+// LoadWorldsFromDir loads either a single world directory (containing world.toml)
+// or all immediate subdirectories under worldsDir that contain a valid world.toml.
 func LoadWorldsFromDir(worldsDir string) ([]*world.LoadedWorld, error) {
+	if _, err := os.Stat(filepath.Join(worldsDir, "world.toml")); err == nil {
+		lw, err := world.LoadDir(worldsDir)
+		if err != nil {
+			return nil, fmt.Errorf("load world %s: %w", worldsDir, err)
+		}
+		return []*world.LoadedWorld{lw}, nil
+	}
 	entries, err := os.ReadDir(worldsDir)
 	if err != nil {
 		return nil, fmt.Errorf("read worlds dir %s: %w", worldsDir, err)

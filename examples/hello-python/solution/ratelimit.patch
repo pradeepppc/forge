@@ -1,0 +1,31 @@
+diff --git a/limiter.py b/limiter.py
+--- a/limiter.py
++++ b/limiter.py
+@@ -11,13 +11,24 @@ class SlidingWindowLimiter:
+         self.window_sec = window_sec
+         self._events = defaultdict(deque)
+ 
++    def _evict(self, key: str, now: float) -> deque:
++        q = self._events[key]
++        cutoff = now - self.window_sec
++        while q and q[0] <= cutoff:
++            q.popleft()
++        return q
++
+     def allow(self, key: str, now: float) -> bool:
+-        # TODO: implement sliding-window eviction and quota check
++        q = self._evict(key, now)
++        if len(q) >= self.max_requests:
++            return False
++        q.append(now)
+         return True
+ 
+     def remaining(self, key: str, now: float) -> int:
+-        # TODO: return remaining quota for key at timestamp now
+-        return self.max_requests
++        q = self._evict(key, now)
++        rem = self.max_requests - len(q)
++        return rem if rem > 0 else 0
+ 
+     def reset(self, key: str) -> None:
+         self._events.pop(key, None)

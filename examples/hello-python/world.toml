@@ -1,0 +1,28 @@
+[world]
+id = "hello-python-ratelimit"
+version = 1
+tier = 1
+verification_tier = "gold"
+timeout_sec = 120
+image = "python:3.12"
+
+[[repos]]
+name = "ratelimit"
+mount = "/workspace/ratelimit"
+url = "https://github.com/pradeepppc/forge"
+base_commit = "HEAD"
+
+[verifier]
+[[verifier.stages]]
+name = "unit_limiter"
+cmd = "cd /workspace/ratelimit && python3 -m unittest test_limiter"
+parser = "binary"
+weight = 0.4
+timeout_sec = 30
+
+[[verifier.stages]]
+name = "integration_burst"
+cmd = "cd /workspace/ratelimit && python3 -m unittest test_integration"
+parser = "binary"
+weight = 0.6
+timeout_sec = 30

@@ -181,12 +181,13 @@ func TestDockerBackend_StartAntiHackHealthcheckAndDestroy(t *testing.T) {
 			HealthcheckInterval: 5 * time.Millisecond,
 		}
 
+		billingSrc := t.TempDir()
 		inst, err := b.Start(context.Background(), StartOptions{
 			World:              w,
 			RolloutID:          "r-agent-1",
 			User:               "1000:1000",
 			MountTestsReadOnly: false,
-			RepoSourceDirs:     map[string]string{"api-gateway": symlinkSrc},
+			RepoSourceDirs:     map[string]string{"api-gateway": symlinkSrc, "billing-svc": billingSrc},
 		})
 		if err != nil {
 			t.Fatalf("Start failed: %v", err)
@@ -447,6 +448,7 @@ func TestDockerBackend_BaseCommitCheckoutGuards(t *testing.T) {
 
 	// 1. SkipBasePatches == true must skip checkoutBaseCommitHost (never clobber pre-faulted repos).
 	repoDir := t.TempDir()
+	billingDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +456,7 @@ func TestDockerBackend_BaseCommitCheckoutGuards(t *testing.T) {
 	b := &DockerBackend{DockerBin: "docker", Runner: fr, StagingRoot: t.TempDir(), HealthcheckInterval: time.Millisecond}
 	inst, err := b.Start(context.Background(), StartOptions{
 		World:           w,
-		RepoSourceDirs:  map[string]string{"api-gateway": repoDir},
+		RepoSourceDirs:  map[string]string{"api-gateway": repoDir, "billing-svc": billingDir},
 		SkipBasePatches: true,
 	})
 	if err != nil {
@@ -467,7 +469,15 @@ func TestDockerBackend_BaseCommitCheckoutGuards(t *testing.T) {
 	}
 	_ = inst.Destroy(context.Background())
 
-	// 2. Non-directory .git pointer file (worktree/submodule) must be rejected.
+	// 2. Partial RepoSourceDirs (missing declared billing-svc) must fail fast.
+	if _, err := b.Start(context.Background(), StartOptions{
+		World:          w,
+		RepoSourceDirs: map[string]string{"api-gateway": repoDir},
+	}); err == nil || !strings.Contains(err.Error(), "missing --repo source dir") {
+		t.Fatalf("expected missing --repo error, got: %v", err)
+	}
+
+	// 3. Non-directory .git pointer file (worktree/submodule) must be rejected.
 	wtDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: /host/repo/.git/worktrees/wt1\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -476,14 +486,33 @@ func TestDockerBackend_BaseCommitCheckoutGuards(t *testing.T) {
 	b2 := &DockerBackend{DockerBin: "docker", Runner: fr2, StagingRoot: t.TempDir(), HealthcheckInterval: time.Millisecond}
 	if _, err := b2.Start(context.Background(), StartOptions{
 		World:          w,
-		RepoSourceDirs: map[string]string{"api-gateway": wtDir},
+		RepoSourceDirs: map[string]string{"api-gateway": wtDir, "billing-svc": billingDir},
 	}); err == nil || !strings.Contains(err.Error(), "non-directory .git file") {
 		t.Fatalf("expected non-directory .git file rejection, got: %v", err)
 	}
 
-	// 3. Flag injection in base_commit must be rejected.
+	// 4. Flag injection in base_commit must be rejected.
 	if err := b2.checkoutBaseCommitHost(context.Background(), repoDir, "--upload-pack=evil"); err == nil {
 		t.Fatalf("expected leading-dash base_commit rejected")
+	}
+
+	// 5. validatePatchDiff must block C-quoted .git paths and mode 120000 symlink diffs.
+	if err := validatePatchDiff([]byte("diff --git a/x b/x\n--- /dev/null\n+++ \"b/.git/config\"\n@@ -0,0 +1 @@\n+bad\n")); err == nil {
+		t.Fatalf("expected C-quoted .git path rejected")
+	}
+	if err := validatePatchDiff([]byte("diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+/tests/secret\n")); err == nil {
+		t.Fatalf("expected symlink mode 120000 rejected")
+	}
+
+	// 6. World.Image takes precedence over default ubuntu:24.04 when StartOptions.Image is empty.
+	wWithImg := *w
+	wWithImg.Spec.World.Image = "python:3.12-slim"
+	so := StartOptions{World: &wWithImg}
+	if err := so.ApplyDefaults(); err != nil {
+		t.Fatal(err)
+	}
+	if so.Image != "python:3.12-slim" {
+		t.Fatalf("expected per-world image python:3.12-slim, got %q", so.Image)
 	}
 }
 

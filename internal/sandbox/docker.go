@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -151,6 +152,7 @@ func (b *DockerBackend) Start(ctx context.Context, opts StartOptions) (Instance,
 			repoHostDirs[name] = dst
 		}
 	}
+	inst.repoHostDirs = repoHostDirs
 
 	// 3. Start supporting services on the private network with hardening and resource limits.
 	type svcHealth struct {
@@ -455,6 +457,7 @@ type dockerInstance struct {
 	workspace      string
 	containers     []string
 	stagingDir     string
+	repoHostDirs   map[string]string
 
 	mu        sync.Mutex
 	destroyed bool
@@ -479,9 +482,13 @@ func (d *dockerInstance) Exec(ctx context.Context, cmd string, opts ExecOptions)
 	}
 	execCtx := ctx
 	var cancel context.CancelFunc
+	inContainerTimeout := false
 	if opts.Timeout > 0 {
-		execCtx, cancel = context.WithTimeout(ctx, opts.Timeout)
+		// Give the host context a grace margin over the in-container timeout so `timeout -k 5`
+		// can terminate runaway child processes cleanly before the docker exec client is killed.
+		execCtx, cancel = context.WithTimeout(ctx, opts.Timeout+10*time.Second)
 		defer cancel()
+		inContainerTimeout = true
 	}
 
 	args := []string{"exec"}
@@ -494,9 +501,22 @@ func (d *dockerInstance) Exec(ctx context.Context, cmd string, opts ExecOptions)
 	for _, k := range sortedMapKeys(opts.Env) {
 		args = append(args, "-e", fmt.Sprintf("%s=%s", k, opts.Env[k]))
 	}
-	args = append(args, d.workspace, "sh", "-c", cmd)
+	if inContainerTimeout {
+		secs := int(math.Ceil(opts.Timeout.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+		wrapped := fmt.Sprintf(`if command -v timeout >/dev/null 2>&1; then timeout -k 5 %d sh -c "$1"; else sh -c "$1"; fi`, secs)
+		args = append(args, d.workspace, "sh", "-c", wrapped, "_", cmd)
+	} else {
+		args = append(args, d.workspace, "sh", "-c", cmd)
+	}
 
-	return d.backend.runner().Run(execCtx, nil, d.backend.dockerBin(), args...)
+	res, err := d.backend.runner().Run(execCtx, nil, d.backend.dockerBin(), args...)
+	if err == nil && inContainerTimeout && res.ExitCode == 124 {
+		res.TimedOut = true
+	}
+	return res, err
 }
 
 // ExtractDiffs extracts a deterministic git diff against each repo's declared BaseCommit
@@ -536,6 +556,8 @@ GIT_INDEX_FILE="$tmpidx" git \
   -c core.pager=cat \
   diff --no-ext-diff --no-textconv --binary --cached "$base_ref"`
 
+	// Never run git on the host against a container-writable repo (a malicious container could plant
+	// .gitattributes + .git/config clean filters to trigger host RCE). Run inside the isolated container.
 	for _, repo := range d.world.Spec.Repos {
 		res, err := d.Exec(ctx, diffScript, ExecOptions{
 			WorkDir: path.Clean(repo.Mount),
@@ -591,7 +613,12 @@ func (d *dockerInstance) ApplyPatches(ctx context.Context, patches []RepoPatch) 
 			"exec", "-i",
 			"-w", mount,
 			d.workspace,
-			"git", "-c", "safe.directory=*", "apply", "--binary", "--whitespace=nowarn", "-",
+			"git",
+			"-c", "safe.directory=*",
+			"-c", "core.hooksPath=/dev/null",
+			"-c", "core.fsmonitor=false",
+			"-c", "core.symlinks=false",
+			"apply", "--binary", "--whitespace=nowarn", "-",
 		}
 		if err := d.backend.runChecked(ctx, p.Diff, args...); err != nil {
 			return fmt.Errorf("apply patch to repo %s: %w", p.RepoName, err)
@@ -600,51 +627,153 @@ func (d *dockerInstance) ApplyPatches(ctx context.Context, patches []RepoPatch) 
 	return nil
 }
 
-// validatePatchDiff rejects oversized patches and headers targeting .git/, absolute paths, or '..'.
+// validatePatchDiff rejects oversized patches, symlink mode diffs (120000),
+// and headers targeting .git/, absolute paths, or '..' (including C-quoted git paths and binary diffs).
 func validatePatchDiff(diff []byte) error {
 	if len(diff) > defaultMaxPatchSize {
 		return fmt.Errorf("patch size %d exceeds max allowed %d bytes", len(diff), defaultMaxPatchSize)
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(diff))
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		var target string
-		switch {
-		case strings.HasPrefix(line, "+++ "):
-			target = strings.TrimPrefix(line, "+++ ")
-		case strings.HasPrefix(line, "--- "):
-			target = strings.TrimPrefix(line, "--- ")
-		case strings.HasPrefix(line, "rename to "):
-			target = strings.TrimPrefix(line, "rename to ")
-		case strings.HasPrefix(line, "copy to "):
-			target = strings.TrimPrefix(line, "copy to ")
-		default:
-			continue
-		}
-		// Strip optional tab timestamp suffix.
+	inHeader := true
+	checkTarget := func(raw, prefix string) error {
+		target := raw
 		if tab := strings.IndexByte(target, '\t'); tab >= 0 {
 			target = target[:tab]
 		}
 		target = strings.TrimSpace(target)
-		if target == "/dev/null" {
-			continue
+		if strings.HasPrefix(target, "\"") && strings.HasSuffix(target, "\"") {
+			unquoted, err := strconv.Unquote(target)
+			if err != nil {
+				return fmt.Errorf("patch header contains invalid quoted path %q: %w", target, err)
+			}
+			target = unquoted
 		}
-		target = strings.TrimPrefix(target, "a/")
-		target = strings.TrimPrefix(target, "b/")
+		if target == "" || target == "/dev/null" {
+			return nil
+		}
+		if prefix != "" {
+			target = strings.TrimPrefix(target, prefix)
+		}
 		if strings.HasPrefix(target, "/") {
 			return fmt.Errorf("patch header targets absolute path %q", target)
 		}
-		for _, seg := range strings.Split(target, "/") {
+		for _, seg := range strings.Split(strings.ReplaceAll(target, "\\", "/"), "/") {
 			if seg == ".." {
 				return fmt.Errorf("patch header contains '..' traversal in %q", target)
 			}
-			if seg == ".git" {
+			if strings.EqualFold(seg, ".git") {
 				return fmt.Errorf("patch header targets forbidden '.git' path %q", target)
+			}
+		}
+		return nil
+	}
+
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if strings.HasPrefix(line, "diff --git ") {
+			inHeader = true
+			for _, tok := range parseDiffGitHeaderPaths(line) {
+				if err := checkTarget(tok, ""); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "@@ ") || strings.HasPrefix(line, "GIT binary patch") {
+			inHeader = false
+			continue
+		}
+		if !inHeader {
+			continue
+		}
+		if strings.HasSuffix(line, " 120000") && (strings.HasPrefix(line, "new file mode ") ||
+			strings.HasPrefix(line, "deleted file mode ") ||
+			strings.HasPrefix(line, "old mode ") ||
+			strings.HasPrefix(line, "new mode ") ||
+			strings.HasPrefix(line, "index ")) {
+			return fmt.Errorf("patch contains forbidden symlink mode (120000)")
+		}
+		switch {
+		case strings.HasPrefix(line, "+++ "):
+			if err := checkTarget(strings.TrimPrefix(line, "+++ "), "b/"); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "--- "):
+			if err := checkTarget(strings.TrimPrefix(line, "--- "), "a/"); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "rename from "):
+			if err := checkTarget(strings.TrimPrefix(line, "rename from "), ""); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "rename to "):
+			if err := checkTarget(strings.TrimPrefix(line, "rename to "), ""); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "copy from "):
+			if err := checkTarget(strings.TrimPrefix(line, "copy from "), ""); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "copy to "):
+			if err := checkTarget(strings.TrimPrefix(line, "copy to "), ""); err != nil {
+				return err
 			}
 		}
 	}
 	return scanner.Err()
+}
+
+func parseDiffGitHeaderPaths(line string) []string {
+	rest := strings.TrimSpace(strings.TrimPrefix(line, "diff --git "))
+	var rawTokens []string
+	for len(rest) > 0 {
+		rest = strings.TrimLeft(rest, " ")
+		if rest == "" {
+			break
+		}
+		if rest[0] == '"' {
+			end := 1
+			for end < len(rest) {
+				if rest[end] == '\\' && end+1 < len(rest) {
+					end += 2
+					continue
+				}
+				if rest[end] == '"' {
+					end++
+					break
+				}
+				end++
+			}
+			rawTokens = append(rawTokens, rest[:end])
+			rest = rest[end:]
+		} else {
+			sp := strings.IndexByte(rest, ' ')
+			if sp < 0 {
+				rawTokens = append(rawTokens, rest)
+				break
+			}
+			rawTokens = append(rawTokens, rest[:sp])
+			rest = rest[sp+1:]
+		}
+	}
+	var out []string
+	for i, tok := range rawTokens {
+		if strings.HasPrefix(tok, "\"") && strings.HasSuffix(tok, "\"") {
+			if uq, err := strconv.Unquote(tok); err == nil {
+				tok = uq
+			}
+		}
+		if i == 0 {
+			tok = strings.TrimPrefix(tok, "a/")
+		} else if i == 1 {
+			tok = strings.TrimPrefix(tok, "b/")
+		}
+		if tok != "" {
+			out = append(out, tok)
+		}
+	}
+	return out
 }
 
 // Destroy tears down all containers, the isolated network, and any staged host files. Idempotent.

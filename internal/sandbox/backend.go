@@ -101,7 +101,11 @@ func (o *StartOptions) ApplyDefaults() error {
 		o.RolloutID = id
 	}
 	if o.Image == "" {
-		o.Image = "ubuntu:24.04"
+		if o.World != nil && strings.TrimSpace(o.World.Spec.World.Image) != "" {
+			o.Image = strings.TrimSpace(o.World.Spec.World.Image)
+		} else {
+			o.Image = "ubuntu:24.04"
+		}
 	}
 	if o.MemoryLimit == "" {
 		o.MemoryLimit = "2g"
@@ -179,6 +183,13 @@ func (o *StartOptions) Validate() error {
 		info, err := os.Stat(dir)
 		if err != nil || !info.IsDir() {
 			return fmt.Errorf("RepoSourceDirs[%q] (%q) is not an existing directory", name, dir)
+		}
+	}
+	if len(o.RepoSourceDirs) > 0 {
+		for _, r := range o.World.Spec.Repos {
+			if _, ok := o.RepoSourceDirs[r.Name]; !ok {
+				return fmt.Errorf("missing --repo source dir for declared repo %q", r.Name)
+			}
 		}
 	}
 	return nil

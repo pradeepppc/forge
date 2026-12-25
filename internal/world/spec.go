@@ -54,6 +54,7 @@ type WorldMeta struct {
 	Tier             int              `toml:"tier"`
 	VerificationTier VerificationTier `toml:"verification_tier"`
 	TimeoutSec       int              `toml:"timeout_sec"`
+	Image            string           `toml:"image,omitempty"`
 }
 
 // RepoSpec describes a single repository mounted into the sandbox workspace.
@@ -144,6 +145,11 @@ func (s *WorldSpec) Validate() error {
 	}
 	if s.World.TimeoutSec <= 0 {
 		errs = append(errs, fmt.Sprintf("world.timeout_sec must be > 0 (got %d)", s.World.TimeoutSec))
+	}
+	if img := strings.TrimSpace(s.World.Image); img != "" {
+		if strings.HasPrefix(img, "-") || strings.ContainsAny(img, "\r\n\x00 \t") {
+			errs = append(errs, fmt.Sprintf("world.image %q must not start with '-' or contain whitespace", s.World.Image))
+		}
 	}
 	switch s.World.VerificationTier {
 	case TierGold, TierSilver, TierSkipped:

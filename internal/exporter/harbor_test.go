@@ -135,3 +135,38 @@ func TestExportHarbor_SafetyGuards(t *testing.T) {
 		t.Fatalf("expected error when world tests/ already has test.sh, got: %v", err)
 	}
 }
+
+func TestExportHarbor_IncludesTestPatchesAndGit(t *testing.T) {
+	loaded := makeExportWorld(t, "")
+	if err := os.MkdirAll(filepath.Join(loaded.Dir, "test_patches"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loaded.Dir, "test_patches", "watermill.patch"), []byte("diff --git a/x_test.go b/x_test.go\n--- /dev/null\n+++ b/x_test.go\n@@ -0,0 +1 @@\n+package p\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := world.LoadDir(loaded.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "harbor-tp")
+	if err := ExportHarbor(reloaded, out, HarborOptions{}); err != nil {
+		t.Fatalf("ExportHarbor: %v", err)
+	}
+	dfBytes, err := os.ReadFile(filepath.Join(out, "environment", "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(dfBytes), "command -v git") {
+		t.Fatalf("expected git install fallback in Dockerfile:\n%s", string(dfBytes))
+	}
+	testShBytes, err := os.ReadFile(filepath.Join(out, "tests", "test.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(testShBytes), "test_patches/watermill.patch") {
+		t.Fatalf("expected test_patches applied in tests/test.sh:\n%s", string(testShBytes))
+	}
+	if _, err := os.Stat(filepath.Join(out, "tests", "test_patches", "watermill.patch")); err != nil {
+		t.Fatalf("expected copied test_patches/watermill.patch: %v", err)
+	}
+}

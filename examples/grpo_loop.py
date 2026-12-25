@@ -1,7 +1,8 @@
 """Minimal GRPO rollout loop using the Forge Unix-socket EnvPool.
 
-Start the daemon first:
-    forge daemon --worlds ./examples --socket /tmp/forge.sock
+Initialize the example repo & start the daemon first:
+    sh examples/hello-python/init_repo.sh /tmp/forge-hello-repo
+    ./bin/forge daemon --worlds ./examples/hello-python --repo ratelimit=/tmp/forge-hello-repo --socket /tmp/forge.sock
 
 Then run:
     PYTHONPATH=./python python3 examples/grpo_loop.py

@@ -4,7 +4,7 @@
 
 - **License:** MIT
 - **Core Runtime:** Go (native Docker/OCI/containerd/Linux netns ecosystem, high-concurrency goroutines, fast static binary)
-- **RL SDK:** Python client communicating with the Go daemon over Unix-domain-socket gRPC (drop-in for `verl`, `OpenRLHF`, `TRL`, and custom GRPO/PPO loops)
+- **RL SDK:** Zero-dependency Python client (`forge-rl`) communicating with the Go daemon over a `0600` Unix-domain-socket HTTP/JSON API (drop-in for `verl`, `OpenRLHF`, `TRL`, and custom GRPO/PPO loops)
 
 ---
 
@@ -75,7 +75,7 @@ forge/
 │   ├── verifier/               # Clean-room diff applier, test parsers (JUnit/Go/Cargo/Pytest), mutation gate
 │   ├── miner/                  # HEAD trace-guided slicer, historical CL graph, LLM proposer
 │   ├── curriculum/             # Rolling pass@k tracker, frontier sampler, CL-ladder scheduler
-│   └── server/                 # Unix-socket gRPC server (`forge daemon`)
+│   └── server/                 # Unix-socket HTTP/JSON server (`forge daemon`)
 ├── python/
 │   ├── pyproject.toml          # `forge-rl` Python package
 │   └── forge_rl/               # Typed async `EnvPool`, `FrontierCurriculum`, verl/TRL adapters

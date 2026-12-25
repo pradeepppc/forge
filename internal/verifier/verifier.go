@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,6 +31,9 @@ type Verifier struct {
 	Backend             sandbox.Backend
 	BaseStartOpts       sandbox.StartOptions
 	HealthcheckInterval time.Duration
+	// AllowTestFileEdits permits candidate diffs to modify repo-resident test files.
+	// Defaults to false (anti-hack: candidate edits to test files are stripped before grading).
+	AllowTestFileEdits bool
 }
 
 // New returns a Verifier using the given sandbox backend.
@@ -126,11 +131,12 @@ func (v *Verifier) VerifyPatches(ctx context.Context, w *world.LoadedWorld, patc
 		DeployOK: true,
 	}
 
-	// Strip any candidate diff sections that touch files owned by hidden test_patches/
-	// to prevent both spurious git-apply conflicts and test-tampering reward hacks.
+	// Anti-hack: strip candidate diff sections touching files owned by hidden test_patches/
+	// AND (unless AllowTestFileEdits is true) any repo-resident test files so RL agents
+	// cannot weaken or delete assertions to reward-hack verification.
 	candidatePatches := patches
-	if len(testPathsByRepo) > 0 && len(patches) > 0 {
-		candidatePatches = filterPatchesExcludingPaths(patches, testPathsByRepo)
+	if len(patches) > 0 && (len(testPathsByRepo) > 0 || !v.AllowTestFileEdits) {
+		candidatePatches = filterCandidatePatches(patches, testPathsByRepo, !v.AllowTestFileEdits)
 	}
 
 	nonEmpty := 0
@@ -208,26 +214,30 @@ func extractDiffPaths(diff []byte) []string {
 	return out
 }
 
-// filterPatchesExcludingPaths drops per-file diff sections from candidate patches whose
-// paths overlap with hidden test_patches/ for the same repo.
-func filterPatchesExcludingPaths(patches []sandbox.RepoPatch, excludedByRepo map[string]map[string]struct{}) []sandbox.RepoPatch {
+// filterCandidatePatches drops per-file diff sections from candidate patches whose
+// paths overlap with hidden test_patches/ or (when stripTestFiles is true) match test file patterns.
+func filterCandidatePatches(patches []sandbox.RepoPatch, excludedByRepo map[string]map[string]struct{}, stripTestFiles bool) []sandbox.RepoPatch {
 	out := make([]sandbox.RepoPatch, 0, len(patches))
 	for _, p := range patches {
 		excluded := excludedByRepo[p.RepoName]
-		if len(excluded) == 0 || len(strings.TrimSpace(string(p.Diff))) == 0 {
+		if (len(excluded) == 0 && !stripTestFiles) || len(strings.TrimSpace(string(p.Diff))) == 0 {
 			out = append(out, p)
 			continue
 		}
 		var kept strings.Builder
 		for _, section := range splitGitDiffSections(string(p.Diff)) {
-			overlap := false
+			blocked := false
 			for _, sp := range sectionPaths(section) {
 				if _, hit := excluded[sp]; hit {
-					overlap = true
+					blocked = true
+					break
+				}
+				if stripTestFiles && isTestFilePath(sp) {
+					blocked = true
 					break
 				}
 			}
-			if !overlap {
+			if !blocked {
 				kept.WriteString(section)
 			}
 		}
@@ -236,6 +246,34 @@ func filterPatchesExcludingPaths(patches []sandbox.RepoPatch, excludedByRepo map
 		out = append(out, cp)
 	}
 	return out
+}
+
+func isTestFilePath(relPath string) bool {
+	lower := strings.ToLower(strings.ReplaceAll(relPath, "\\", "/"))
+	base := lower
+	if idx := strings.LastIndexByte(lower, '/'); idx >= 0 {
+		base = lower[idx+1:]
+	}
+	for _, seg := range strings.Split(lower, "/") {
+		if seg == "tests" || seg == "__tests__" || seg == "test" || seg == "e2e" {
+			return true
+		}
+	}
+	return base == "conftest.py" ||
+		strings.HasSuffix(base, "_test.go") ||
+		strings.HasSuffix(base, "_test.rs") ||
+		strings.HasSuffix(base, "_test.py") ||
+		(strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) ||
+		strings.HasSuffix(base, ".test.ts") ||
+		strings.HasSuffix(base, ".spec.ts") ||
+		strings.HasSuffix(base, ".test.tsx") ||
+		strings.HasSuffix(base, ".spec.tsx") ||
+		strings.HasSuffix(base, ".test.js") ||
+		strings.HasSuffix(base, ".spec.js") ||
+		strings.HasSuffix(base, ".test.jsx") ||
+		strings.HasSuffix(base, ".spec.jsx") ||
+		strings.HasSuffix(base, "test.java") ||
+		strings.HasSuffix(base, "tests.java")
 }
 
 func splitGitDiffSections(diff string) []string {
@@ -269,12 +307,21 @@ func sectionPaths(section string) []string {
 		if tab := strings.IndexByte(p, '\t'); tab >= 0 {
 			p = p[:tab]
 		}
-		p = strings.Trim(p, "\"")
+		if strings.HasPrefix(p, "\"") && strings.HasSuffix(p, "\"") {
+			if uq, err := strconv.Unquote(p); err == nil {
+				p = uq
+			} else {
+				p = strings.Trim(p, "\"")
+			}
+		}
 		if p == "" || p == "/dev/null" {
 			return
 		}
-		p = strings.TrimPrefix(p, prefix)
-		if p != "" {
+		if prefix != "" {
+			p = strings.TrimPrefix(p, prefix)
+		}
+		p = path.Clean(strings.ReplaceAll(p, "\\", "/"))
+		if p != "" && p != "." {
 			if _, ok := seen[p]; !ok {
 				seen[p] = struct{}{}
 				paths = append(paths, p)
@@ -283,10 +330,17 @@ func sectionPaths(section string) []string {
 	}
 	for _, line := range strings.Split(section, "\n") {
 		line = strings.TrimRight(line, "\r")
-		if strings.HasPrefix(line, "@@ ") {
+		if strings.HasPrefix(line, "@@ ") || strings.HasPrefix(line, "GIT binary patch") {
 			break
 		}
 		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "diff --git "))
+			parts := strings.Fields(rest)
+			if len(parts) >= 2 {
+				add(parts[0], "a/")
+				add(parts[1], "b/")
+			}
 		case strings.HasPrefix(line, "--- "):
 			add(strings.TrimPrefix(line, "--- "), "a/")
 		case strings.HasPrefix(line, "+++ "):
@@ -295,6 +349,10 @@ func sectionPaths(section string) []string {
 			add(strings.TrimPrefix(line, "rename from "), "")
 		case strings.HasPrefix(line, "rename to "):
 			add(strings.TrimPrefix(line, "rename to "), "")
+		case strings.HasPrefix(line, "copy from "):
+			add(strings.TrimPrefix(line, "copy from "), "")
+		case strings.HasPrefix(line, "copy to "):
+			add(strings.TrimPrefix(line, "copy to "), "")
 		}
 	}
 	return paths
