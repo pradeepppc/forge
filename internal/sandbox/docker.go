@@ -1,0 +1,675 @@
+package sandbox
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pradeepppc/forge/internal/world"
+)
+
+// DockerBackend runs isolated single- or multi-service sandboxes via the Docker CLI.
+type DockerBackend struct {
+	DockerBin string
+	Runner    CommandRunner
+	// StagingRoot is the host directory used for per-rollout CoW workspace copies.
+	// Defaults to os.TempDir().
+	StagingRoot string
+	// HealthcheckInterval controls polling frequency for supporting service readiness.
+	// Defaults to 500ms.
+	HealthcheckInterval time.Duration
+}
+
+// NewDockerBackend returns a DockerBackend backed by the host docker CLI.
+func NewDockerBackend() *DockerBackend {
+	return &DockerBackend{
+		DockerBin: "docker",
+		Runner:    &OSCommandRunner{},
+	}
+}
+
+func (b *DockerBackend) dockerBin() string {
+	if b.DockerBin != "" {
+		return b.DockerBin
+	}
+	return "docker"
+}
+
+func (b *DockerBackend) runner() CommandRunner {
+	if b.Runner != nil {
+		return b.Runner
+	}
+	return &OSCommandRunner{}
+}
+
+func (b *DockerBackend) healthcheckInterval() time.Duration {
+	if b.HealthcheckInterval > 0 {
+		return b.HealthcheckInterval
+	}
+	return 500 * time.Millisecond
+}
+
+// Start boots an isolated Docker network, all supporting services/stubs, and the workspace container.
+// If any step fails, all partially created resources are automatically torn down.
+func (b *DockerBackend) Start(ctx context.Context, opts StartOptions) (Instance, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := opts.ApplyDefaults(); err != nil {
+		return nil, err
+	}
+	if err := opts.Validate(); err != nil {
+		return nil, err
+	}
+
+	inst := &dockerInstance{
+		id:        opts.RolloutID,
+		backend:   b,
+		world:     opts.World,
+		network:   "forge-net-" + opts.RolloutID,
+		workspace: "forge-ws-" + opts.RolloutID,
+	}
+
+	cleanupOnErr := func(cause error) (Instance, error) {
+		_ = inst.Destroy(context.Background())
+		return nil, cause
+	}
+
+	// 1. Create isolated per-rollout Docker network (internal by default: zero internet egress).
+	// Record networkCreated before invoking docker so cancellation mid-command still cleans up.
+	inst.networkCreated = true
+	netArgs := []string{"network", "create", "--label", "forge.rollout=" + inst.id}
+	if !opts.AllowExternalNetwork {
+		netArgs = append(netArgs, "--internal")
+	}
+	netArgs = append(netArgs, inst.network)
+	if err := b.runChecked(ctx, nil, netArgs...); err != nil {
+		return cleanupOnErr(fmt.Errorf("create network %s: %w", inst.network, err))
+	}
+
+	// 2. Stage local repo copies (if provided) into a per-rollout temp directory so host repos are never mutated.
+	repoHostDirs := make(map[string]string, len(opts.RepoSourceDirs))
+	if len(opts.RepoSourceDirs) > 0 {
+		stageDir, err := os.MkdirTemp(b.StagingRoot, "forge-stage-"+inst.id+"-")
+		if err != nil {
+			return cleanupOnErr(fmt.Errorf("create staging dir: %w", err))
+		}
+		if err := validateBindMountPath("StagingDir", stageDir); err != nil {
+			_ = os.RemoveAll(stageDir)
+			return cleanupOnErr(err)
+		}
+		inst.stagingDir = stageDir
+
+		for _, name := range sortedMapKeys(opts.RepoSourceDirs) {
+			src := opts.RepoSourceDirs[name]
+			dst := filepath.Join(stageDir, name)
+			if err := copyDir(src, dst); err != nil {
+				return cleanupOnErr(fmt.Errorf("stage repo %s: %w", name, err))
+			}
+			repoHostDirs[name] = dst
+		}
+	}
+
+	// 3. Start supporting services on the private network with hardening and resource limits.
+	type svcHealth struct {
+		name    string
+		ctrName string
+		cmd     string
+	}
+	var pendingHealth []svcHealth
+
+	for _, name := range sortedMapKeys(opts.World.Spec.Services) {
+		svc := opts.World.Spec.Services[name]
+		ctrName := fmt.Sprintf("forge-svc-%s-%s", inst.id, name)
+		args := []string{
+			"run", "-d",
+			"--name", ctrName,
+			"--network", inst.network,
+			"--network-alias", name,
+			"--label", "forge.rollout=" + inst.id,
+			"--label", "forge.role=service",
+			"--memory", opts.MemoryLimit,
+			"--cpus", opts.CPULimit,
+			"--pids-limit", strconv.Itoa(opts.PidsLimit),
+			"--security-opt", "no-new-privileges",
+		}
+		for _, k := range sortedMapKeys(svc.Env) {
+			args = append(args, "-e", fmt.Sprintf("%s=%s", k, svc.Env[k]))
+		}
+		if svc.SeedSQL != "" {
+			hostSeed := filepath.Join(opts.World.Dir, filepath.FromSlash(svc.SeedSQL))
+			if err := validateBindMountPath("services."+name+".seed_sql", hostSeed); err != nil {
+				return cleanupOnErr(err)
+			}
+			args = append(args, "--mount", fmt.Sprintf("type=bind,source=%s,target=/docker-entrypoint-initdb.d/seed.sql,readonly", hostSeed))
+		}
+		args = append(args, svc.Image)
+
+		inst.containers = append(inst.containers, ctrName)
+		if err := b.runChecked(ctx, nil, args...); err != nil {
+			return cleanupOnErr(fmt.Errorf("start service %s: %w", name, err))
+		}
+		if strings.TrimSpace(svc.Healthcheck) != "" {
+			pendingHealth = append(pendingHealth, svcHealth{name: name, ctrName: ctrName, cmd: svc.Healthcheck})
+		}
+	}
+
+	// 4. Start deterministic replay stubs on the private network.
+	for _, name := range sortedMapKeys(opts.World.Spec.Stubs) {
+		stub := opts.World.Spec.Stubs[name]
+		ctrName := fmt.Sprintf("forge-stub-%s-%s", inst.id, name)
+		args := []string{
+			"run", "-d",
+			"--name", ctrName,
+			"--network", inst.network,
+			"--network-alias", name,
+			"--label", "forge.rollout=" + inst.id,
+			"--label", "forge.role=stub",
+			"--memory", opts.MemoryLimit,
+			"--cpus", opts.CPULimit,
+			"--pids-limit", strconv.Itoa(opts.PidsLimit),
+			"--security-opt", "no-new-privileges",
+		}
+		for _, k := range sortedMapKeys(stub.Env) {
+			args = append(args, "-e", fmt.Sprintf("%s=%s", k, stub.Env[k]))
+		}
+		if stub.Mappings != "" {
+			hostMappings := filepath.Join(opts.World.Dir, filepath.FromSlash(stub.Mappings))
+			if err := validateBindMountPath("stubs."+name+".mappings", hostMappings); err != nil {
+				return cleanupOnErr(err)
+			}
+			args = append(args, "--mount", fmt.Sprintf("type=bind,source=%s,target=/home/wiremock/mappings,readonly", hostMappings))
+		}
+		args = append(args, stub.Image)
+
+		inst.containers = append(inst.containers, ctrName)
+		if err := b.runChecked(ctx, nil, args...); err != nil {
+			return cleanupOnErr(fmt.Errorf("start stub %s: %w", name, err))
+		}
+	}
+
+	// 5. Wait for declared service healthchecks before exposing the workspace.
+	if len(pendingHealth) > 0 {
+		hCtx, cancel := context.WithTimeout(ctx, opts.HealthcheckTimeout)
+		defer cancel()
+		for _, sh := range pendingHealth {
+			if err := b.waitServiceHealthy(hCtx, sh.ctrName, sh.cmd); err != nil {
+				return cleanupOnErr(fmt.Errorf("service %s healthcheck failed: %w", sh.name, err))
+			}
+		}
+	}
+
+	// 6. Start the isolated, hardened workspace container.
+	wsArgs := []string{
+		"run", "-d",
+		"--name", inst.workspace,
+		"--network", inst.network,
+		"--network-alias", "workspace",
+		"--label", "forge.rollout=" + inst.id,
+		"--label", "forge.role=workspace",
+		"--memory", opts.MemoryLimit,
+		"--cpus", opts.CPULimit,
+		"--pids-limit", strconv.Itoa(opts.PidsLimit),
+		"--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges",
+		"-w", "/workspace",
+	}
+	if opts.User != "" {
+		wsArgs = append(wsArgs, "--user", opts.User)
+	}
+	for _, repo := range opts.World.Spec.Repos {
+		if hostDir, ok := repoHostDirs[repo.Name]; ok {
+			wsArgs = append(wsArgs, "--mount", fmt.Sprintf("type=bind,source=%s,target=%s", hostDir, path.Clean(repo.Mount)))
+		}
+	}
+	// Anti-hack boundary: NEVER mount /tests unless explicitly requested for clean-room verification.
+	if opts.MountTestsReadOnly {
+		wsArgs = append(wsArgs, "--mount", fmt.Sprintf("type=bind,source=%s,target=/tests,readonly", opts.World.TestsDir))
+	}
+	wsArgs = append(wsArgs, opts.Image, "sleep", "infinity")
+
+	inst.containers = append(inst.containers, inst.workspace)
+	if err := b.runChecked(ctx, nil, wsArgs...); err != nil {
+		return cleanupOnErr(fmt.Errorf("start workspace container: %w", err))
+	}
+
+	return inst, nil
+}
+
+func (b *DockerBackend) waitServiceHealthy(ctx context.Context, ctrName, checkCmd string) error {
+	interval := b.healthcheckInterval()
+	for {
+		res, err := b.runner().Run(ctx, nil, b.dockerBin(), "exec", ctrName, "sh", "-c", checkCmd)
+		if err == nil && !res.TimedOut && res.ExitCode == 0 {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// Fork launches count isolated parallel sandbox instances concurrently (e.g. for a GRPO group).
+// If any instance fails to start, sibling startups are cancelled and all created instances are destroyed.
+func (b *DockerBackend) Fork(ctx context.Context, opts StartOptions, count int) ([]Instance, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if count <= 0 {
+		return nil, fmt.Errorf("Fork count must be > 0 (got %d)", count)
+	}
+
+	baseID := opts.RolloutID
+	if baseID != "" {
+		if !validRolloutID.MatchString(baseID) {
+			return nil, fmt.Errorf("invalid base RolloutID %q: must match [a-z0-9][a-z0-9-]{1,47}", baseID)
+		}
+		maxSuffixLen := 1 + len(strconv.Itoa(count-1))
+		if len(baseID)+maxSuffixLen > maxRolloutIDLen {
+			return nil, fmt.Errorf("RolloutID %q too long for Fork(count=%d): exceeds %d chars", baseID, count, maxRolloutIDLen)
+		}
+	}
+
+	forkCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	instances := make([]Instance, count)
+	errs := make([]error, count)
+
+	var wg sync.WaitGroup
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			childOpts := opts
+			if baseID != "" {
+				childOpts.RolloutID = fmt.Sprintf("%s-%d", baseID, idx)
+			} else {
+				childOpts.RolloutID = ""
+			}
+			inst, err := b.Start(forkCtx, childOpts)
+			if err != nil {
+				errs[idx] = err
+				cancel()
+				return
+			}
+			instances[idx] = inst
+		}(i)
+	}
+	wg.Wait()
+
+	var joinedErr error
+	for _, err := range errs {
+		if err != nil {
+			joinedErr = errors.Join(joinedErr, err)
+		}
+	}
+	if joinedErr != nil {
+		for _, inst := range instances {
+			if inst != nil {
+				_ = inst.Destroy(context.Background())
+			}
+		}
+		return nil, joinedErr
+	}
+	return instances, nil
+}
+
+func (b *DockerBackend) runChecked(ctx context.Context, stdin []byte, args ...string) error {
+	res, err := b.runner().Run(ctx, stdin, b.dockerBin(), args...)
+	if err != nil {
+		return err
+	}
+	if res.TimedOut {
+		return fmt.Errorf("docker %s timed out", strings.Join(args[:min(2, len(args))], " "))
+	}
+	if res.ExitCode != 0 {
+		msg := strings.TrimSpace(string(res.Stderr))
+		if msg == "" {
+			msg = strings.TrimSpace(string(res.Stdout))
+		}
+		return fmt.Errorf("docker exited %d: %s", res.ExitCode, msg)
+	}
+	return nil
+}
+
+type dockerInstance struct {
+	id             string
+	backend        *DockerBackend
+	world          *world.LoadedWorld
+	network        string
+	networkCreated bool
+	workspace      string
+	containers     []string
+	stagingDir     string
+
+	mu        sync.Mutex
+	destroyed bool
+}
+
+func (d *dockerInstance) ID() string {
+	return d.id
+}
+
+func (d *dockerInstance) isDestroyed() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.destroyed
+}
+
+func (d *dockerInstance) Exec(ctx context.Context, cmd string, opts ExecOptions) (ExecResult, error) {
+	if d.isDestroyed() {
+		return ExecResult{}, ErrInstanceDestroyed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	execCtx := ctx
+	var cancel context.CancelFunc
+	if opts.Timeout > 0 {
+		execCtx, cancel = context.WithTimeout(ctx, opts.Timeout)
+		defer cancel()
+	}
+
+	args := []string{"exec"}
+	if opts.WorkDir != "" {
+		args = append(args, "-w", opts.WorkDir)
+	}
+	if opts.User != "" {
+		args = append(args, "-u", opts.User)
+	}
+	for _, k := range sortedMapKeys(opts.Env) {
+		args = append(args, "-e", fmt.Sprintf("%s=%s", k, opts.Env[k]))
+	}
+	args = append(args, d.workspace, "sh", "-c", cmd)
+
+	return d.backend.runner().Run(execCtx, nil, d.backend.dockerBin(), args...)
+}
+
+// ExtractDiffs extracts a deterministic git diff against each repo's declared BaseCommit
+// (including committed changes and newly created untracked files) without mutating .git/index
+// and with hardened git flags to defeat .git/config tampering.
+func (d *dockerInstance) ExtractDiffs(ctx context.Context) ([]RepoPatch, error) {
+	if d.isDestroyed() {
+		return nil, ErrInstanceDestroyed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	patches := make([]RepoPatch, 0, len(d.world.Spec.Repos))
+
+	const diffScript = `set -eu
+tmpidx=$(mktemp)
+trap 'rm -f "$tmpidx"' EXIT
+if [ -f .git/index ]; then
+  cp .git/index "$tmpidx"
+else
+  rm -f "$tmpidx"
+fi
+GIT_INDEX_FILE="$tmpidx" git \
+  -c safe.directory='*' \
+  -c core.hooksPath=/dev/null \
+  -c core.fsmonitor=false \
+  -c diff.external= \
+  -c core.pager=cat \
+  add -A
+GIT_INDEX_FILE="$tmpidx" git \
+  -c safe.directory='*' \
+  -c core.hooksPath=/dev/null \
+  -c core.fsmonitor=false \
+  -c diff.external= \
+  -c core.pager=cat \
+  diff --no-ext-diff --no-textconv --binary --cached "$FORGE_BASE_COMMIT"`
+
+	for _, repo := range d.world.Spec.Repos {
+		res, err := d.Exec(ctx, diffScript, ExecOptions{
+			WorkDir: path.Clean(repo.Mount),
+			Env:     map[string]string{"FORGE_BASE_COMMIT": repo.BaseCommit},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("extract diff for repo %s: %w", repo.Name, err)
+		}
+		if res.TimedOut {
+			return nil, fmt.Errorf("extract diff for repo %s timed out", repo.Name)
+		}
+		if res.StdoutTruncated {
+			return nil, fmt.Errorf("extract diff for repo %s exceeded output buffer limit", repo.Name)
+		}
+		if res.ExitCode != 0 {
+			return nil, fmt.Errorf("extract diff for repo %s failed (exit %d): %s",
+				repo.Name, res.ExitCode, strings.TrimSpace(string(res.Stderr)))
+		}
+		patches = append(patches, RepoPatch{
+			RepoName: repo.Name,
+			Mount:    path.Clean(repo.Mount),
+			Diff:     res.Stdout,
+		})
+	}
+	return patches, nil
+}
+
+// ApplyPatches validates and applies clean-room patches to declared repos via stdin.
+func (d *dockerInstance) ApplyPatches(ctx context.Context, patches []RepoPatch) error {
+	if d.isDestroyed() {
+		return ErrInstanceDestroyed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	repoMounts := make(map[string]string, len(d.world.Spec.Repos))
+	for _, r := range d.world.Spec.Repos {
+		repoMounts[r.Name] = path.Clean(r.Mount)
+	}
+
+	for _, p := range patches {
+		mount, ok := repoMounts[p.RepoName]
+		if !ok {
+			return fmt.Errorf("patch targets unknown repo %q", p.RepoName)
+		}
+		if len(strings.TrimSpace(string(p.Diff))) == 0 {
+			continue
+		}
+		if err := validatePatchDiff(p.Diff); err != nil {
+			return fmt.Errorf("invalid patch for repo %s: %w", p.RepoName, err)
+		}
+		args := []string{
+			"exec", "-i",
+			"-w", mount,
+			d.workspace,
+			"git", "-c", "safe.directory=*", "apply", "--binary", "--whitespace=nowarn", "-",
+		}
+		if err := d.backend.runChecked(ctx, p.Diff, args...); err != nil {
+			return fmt.Errorf("apply patch to repo %s: %w", p.RepoName, err)
+		}
+	}
+	return nil
+}
+
+// validatePatchDiff rejects oversized patches and headers targeting .git/, absolute paths, or '..'.
+func validatePatchDiff(diff []byte) error {
+	if len(diff) > defaultMaxPatchSize {
+		return fmt.Errorf("patch size %d exceeds max allowed %d bytes", len(diff), defaultMaxPatchSize)
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(diff))
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		var target string
+		switch {
+		case strings.HasPrefix(line, "+++ "):
+			target = strings.TrimPrefix(line, "+++ ")
+		case strings.HasPrefix(line, "--- "):
+			target = strings.TrimPrefix(line, "--- ")
+		case strings.HasPrefix(line, "rename to "):
+			target = strings.TrimPrefix(line, "rename to ")
+		case strings.HasPrefix(line, "copy to "):
+			target = strings.TrimPrefix(line, "copy to ")
+		default:
+			continue
+		}
+		// Strip optional tab timestamp suffix.
+		if tab := strings.IndexByte(target, '\t'); tab >= 0 {
+			target = target[:tab]
+		}
+		target = strings.TrimSpace(target)
+		if target == "/dev/null" {
+			continue
+		}
+		target = strings.TrimPrefix(target, "a/")
+		target = strings.TrimPrefix(target, "b/")
+		if strings.HasPrefix(target, "/") {
+			return fmt.Errorf("patch header targets absolute path %q", target)
+		}
+		for _, seg := range strings.Split(target, "/") {
+			if seg == ".." {
+				return fmt.Errorf("patch header contains '..' traversal in %q", target)
+			}
+			if seg == ".git" {
+				return fmt.Errorf("patch header targets forbidden '.git' path %q", target)
+			}
+		}
+	}
+	return scanner.Err()
+}
+
+// Destroy tears down all containers, the isolated network, and any staged host files. Idempotent.
+func (d *dockerInstance) Destroy(ctx context.Context) error {
+	d.mu.Lock()
+	if d.destroyed {
+		d.mu.Unlock()
+		return nil
+	}
+	d.destroyed = true
+	containers := append([]string(nil), d.containers...)
+	netCreated := d.networkCreated
+	stagingDir := d.stagingDir
+	d.mu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var errs []error
+	// Remove containers in reverse startup order.
+	for i := len(containers) - 1; i >= 0; i-- {
+		if err := d.backend.runChecked(ctx, nil, "rm", "-f", containers[i]); err != nil {
+			errs = append(errs, fmt.Errorf("remove container %s: %w", containers[i], err))
+		}
+	}
+	if netCreated {
+		if err := d.backend.runChecked(ctx, nil, "network", "rm", d.network); err != nil {
+			errs = append(errs, fmt.Errorf("remove network %s: %w", d.network, err))
+		}
+	}
+	if stagingDir != "" {
+		// Ensure read-only staged dirs (e.g. .git/objects) are writable before removal.
+		_ = makeTreeWritable(stagingDir)
+		if err := os.RemoveAll(stagingDir); err != nil {
+			errs = append(errs, fmt.Errorf("remove staging dir %s: %w", stagingDir, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func sortedMapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func copyDir(src, dst string) error {
+	// Resolve symlinked root so we always copy contents rather than creating a symlink back to the host repo.
+	realSrc, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return fmt.Errorf("resolve source dir %q: %w", src, err)
+	}
+	srcInfo, err := os.Stat(realSrc)
+	if err != nil || !srcInfo.IsDir() {
+		return fmt.Errorf("source %q is not a directory", src)
+	}
+
+	return filepath.Walk(realSrc, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(realSrc, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		mode := info.Mode()
+
+		if mode&os.ModeSymlink != 0 {
+			linkTarget, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(linkTarget, target)
+		}
+		if info.IsDir() {
+			// Ensure owner rwx so files can be copied into read-only dirs and cleaned up later.
+			return os.MkdirAll(target, mode.Perm()|0o700)
+		}
+		if !mode.IsRegular() {
+			// Skip special files (FIFOs, sockets, device nodes) so staging never deadlocks.
+			return nil
+		}
+		return copyFile(p, target, mode.Perm()|0o600)
+	})
+}
+
+func makeTreeWritable(root string) error {
+	return filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return nil
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if info.IsDir() {
+			_ = os.Chmod(p, info.Mode().Perm()|0o700)
+		} else if info.Mode().IsRegular() {
+			_ = os.Chmod(p, info.Mode().Perm()|0o600)
+		}
+		return nil
+	})
+}
+
+func copyFile(src, dst string, perm os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
