@@ -11,8 +11,10 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/pradeepppc/forge/internal/curriculum"
 	"github.com/pradeepppc/forge/internal/miner"
 	"github.com/pradeepppc/forge/internal/sandbox"
+	"github.com/pradeepppc/forge/internal/server"
 	"github.com/pradeepppc/forge/internal/verifier"
 	"github.com/pradeepppc/forge/internal/world"
 )
@@ -64,6 +66,11 @@ func main() {
 		}
 	case "mine":
 		if err := runMine(ctx, os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	case "daemon":
+		if err := runDaemon(ctx, os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
@@ -286,6 +293,60 @@ func runMine(ctx context.Context, args []string) error {
 	return nil
 }
 
+func runDaemon(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	worldsDir := fs.String("worlds", "", "directory containing verified world subdirectories (required)")
+	socketPath := fs.String("socket", "/tmp/forge.sock", "Unix domain socket path")
+	image := fs.String("image", "ubuntu:24.04", "workspace container image")
+	user := fs.String("user", "", "workspace container user/uid (e.g. 1000:1000)")
+	maxActive := fs.Int("max-active", 256, "maximum concurrent active sandboxes")
+	repos := kvMapFlag{}
+	fs.Var(repos, "repo", "map local repo directory: --repo name=/path (repeatable)")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if strings.TrimSpace(*worldsDir) == "" {
+		return fmt.Errorf("usage: forge daemon --worlds <dir> [--socket /tmp/forge.sock] [flags]")
+	}
+	if *maxActive <= 0 {
+		return fmt.Errorf("--max-active must be > 0 (got %d)", *maxActive)
+	}
+
+	worlds, err := server.LoadWorldsFromDir(*worldsDir)
+	if err != nil {
+		return err
+	}
+	sched, err := curriculum.New(worlds, curriculum.Config{})
+	if err != nil {
+		return err
+	}
+
+	backend := sandbox.NewDockerBackend()
+	baseOpts := sandbox.StartOptions{
+		Image:          *image,
+		User:           *user,
+		RepoSourceDirs: repos,
+	}
+	ver := verifier.New(backend)
+	ver.BaseStartOpts = baseOpts
+
+	d := server.NewDaemon(sched, backend, ver, baseOpts)
+	d.MaxActiveEnvs = *maxActive
+	d.OnReady = func(sock string) {
+		fmt.Printf("forge daemon listening on unix://%s (worlds=%d, unlocked_tier=%d)\n",
+			sock, sched.Len(), sched.UnlockedTier())
+	}
+
+	return d.ServeUnix(ctx, *socketPath)
+}
+
 func printUsage() {
 	fmt.Println(`forge - Deterministic, multi-repo RL environment runtime & verifier
 
@@ -293,6 +354,7 @@ Usage:
   forge validate <world-dir>        Validate a world directory (world.toml, instruction.md, tests/)
   forge verify [flags] <world-dir>  Run the 4-stage Admission Gate (no-op, oracle, determinism, mutants)
   forge mine [flags]                Mine verified RL worlds from OTLP traces + offline LLM proposer
+  forge daemon [flags]              Start the Unix-socket RL EnvPool daemon for Python trainers
   forge version                     Print forge version
   forge help                        Show this help message`)
 }
