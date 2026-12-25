@@ -11,12 +11,14 @@ import (
 
 // LoadedWorld represents a validated world directory loaded from disk.
 type LoadedWorld struct {
-	Dir         string
-	Spec        WorldSpec
-	Instruction string
-	TestsDir    string
-	SolutionDir string
-	HasSolution bool
+	Dir            string
+	Spec           WorldSpec
+	Instruction    string
+	TestsDir       string
+	SolutionDir    string
+	HasSolution    bool
+	BasePatchesDir string
+	HasBasePatches bool
 }
 
 // ParseTOML decodes, applies defaults to, and validates a WorldSpec from raw TOML bytes.
@@ -104,13 +106,19 @@ func LoadDir(dir string) (*LoadedWorld, error) {
 	solInfo, err := os.Stat(solutionDir)
 	hasSolution := err == nil && solInfo.IsDir()
 
+	basePatchesDir := filepath.Join(absDir, "base_patches")
+	bpInfo, bpErr := os.Stat(basePatchesDir)
+	hasBasePatches := bpErr == nil && bpInfo.IsDir()
+
 	return &LoadedWorld{
-		Dir:         absDir,
-		Spec:        *spec,
-		Instruction: instruction,
-		TestsDir:    testsDir,
-		SolutionDir: solutionDir,
-		HasSolution: hasSolution,
+		Dir:            absDir,
+		Spec:           *spec,
+		Instruction:    instruction,
+		TestsDir:       testsDir,
+		SolutionDir:    solutionDir,
+		HasSolution:    hasSolution,
+		BasePatchesDir: basePatchesDir,
+		HasBasePatches: hasBasePatches,
 	}, nil
 }
 

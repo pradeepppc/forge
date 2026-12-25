@@ -197,6 +197,15 @@ func (m *Miner) processCandidate(
 			}, nil
 		}
 	}
+	for _, fe := range cand.FaultEdits {
+		if _, ok := knownRepos[fe.Repo]; !ok {
+			return CandidateOutcome{
+				TaskID:        taskID,
+				SliceID:       sliceID,
+				SkippedReason: fmt.Sprintf("unknown_repo: %s", fe.Repo),
+			}, nil
+		}
+	}
 
 	// Build candidate world in a temporary directory with guaranteed deferred cleanup.
 	stageParent, err := os.MkdirTemp(cfg.OutputDir, ".forge-candidate-*")
@@ -211,12 +220,47 @@ func (m *Miner) processCandidate(
 	candSpec := cloneWorldSpec(cfg.BaseWorldSpec)
 	candSpec.World.ID = taskID
 
-	if err := EmitWorldDir(stageDir, candSpec, cand.InstructionMD, cfg.TestsDir, cfg.FixturesDir, cand.OraclePatches); err != nil {
+	oraclePatches := cand.OraclePatches
+	var faultPatches map[string]string
+	admissionRepoDirs := cfg.RepoDirs
+
+	if len(cand.FaultEdits) > 0 {
+		mat, err := MaterializeFault(ctx, cfg.RepoDirs, cand.FaultEdits, stageParent)
+		if err != nil {
+			if ctx.Err() != nil {
+				return CandidateOutcome{}, ctx.Err()
+			}
+			return CandidateOutcome{
+				TaskID:        taskID,
+				SliceID:       sliceID,
+				SkippedReason: fmt.Sprintf("fault_materialize_error: %v", err),
+			}, nil
+		}
+		oraclePatches = mat.OraclePatches
+		faultPatches = mat.FaultPatches
+		admissionRepoDirs = mat.BrokenRepoDirs
+		for i := range candSpec.Repos {
+			if sha, ok := mat.OriginalHeadSHAs[candSpec.Repos[i].Name]; ok && sha != "" {
+				candSpec.Repos[i].BaseCommit = sha
+			}
+		}
+	}
+
+	if err := EmitWorldDir(stageDir, candSpec, cand.InstructionMD, cfg.TestsDir, cfg.FixturesDir, oraclePatches); err != nil {
 		return CandidateOutcome{
 			TaskID:        taskID,
 			SliceID:       sliceID,
 			SkippedReason: fmt.Sprintf("emit_error: %v", err),
 		}, nil
+	}
+	if len(faultPatches) > 0 {
+		if err := writePatchMap(filepath.Join(stageDir, "base_patches"), faultPatches, knownRepos); err != nil {
+			return CandidateOutcome{
+				TaskID:        taskID,
+				SliceID:       sliceID,
+				SkippedReason: fmt.Sprintf("emit_base_patches_error: %v", err),
+			}, nil
+		}
 	}
 
 	loaded, err := world.LoadDir(stageDir)
@@ -230,7 +274,17 @@ func (m *Miner) processCandidate(
 
 	var admReport *verifier.AdmissionReport
 	if !cfg.SkipAdmissionGate {
-		adm, err := m.Verifier.RunAdmissionGate(ctx, loaded, cfg.AdmissionOpts)
+		// Use a per-candidate shallow copy of Verifier so RepoSourceDirs points to the broken base repos
+		// without mutating m.Verifier across candidates or clobbering pre-configured RepoSourceDirs.
+		candVerifier := *m.Verifier
+		if len(admissionRepoDirs) > 0 {
+			candVerifier.BaseStartOpts.RepoSourceDirs = maps.Clone(admissionRepoDirs)
+		}
+		if len(cand.FaultEdits) > 0 {
+			candVerifier.BaseStartOpts.SkipBasePatches = true
+		}
+
+		adm, err := candVerifier.RunAdmissionGate(ctx, loaded, cfg.AdmissionOpts)
 		if err != nil {
 			if ctx.Err() != nil {
 				return CandidateOutcome{}, ctx.Err()
@@ -310,22 +364,31 @@ func EmitWorldDir(destDir string, spec world.WorldSpec, instructionMD, testsSrcD
 		}
 	}
 
-	solDir := filepath.Join(destDir, "solution")
-	if err := os.MkdirAll(solDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir solution: %w", err)
+	if err := writePatchMap(filepath.Join(destDir, "solution"), oraclePatches, knownRepos); err != nil {
+		return err
 	}
-	repoNames := make([]string, 0, len(oraclePatches))
-	for r := range oraclePatches {
+	return nil
+}
+
+func writePatchMap(dir string, patches map[string]string, knownRepos map[string]struct{}) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", dir, err)
+	}
+	repoNames := make([]string, 0, len(patches))
+	for r := range patches {
+		if _, ok := knownRepos[r]; !ok {
+			return fmt.Errorf("patch key %q is not a declared repo", r)
+		}
 		repoNames = append(repoNames, r)
 	}
 	sort.Strings(repoNames)
 	for _, repo := range repoNames {
-		diff := oraclePatches[repo]
+		diff := patches[repo]
 		if strings.TrimSpace(diff) == "" {
 			continue
 		}
-		if err := os.WriteFile(filepath.Join(solDir, repo+".patch"), []byte(diff), 0o644); err != nil {
-			return fmt.Errorf("write oracle patch %s: %w", repo, err)
+		if err := os.WriteFile(filepath.Join(dir, repo+".patch"), []byte(diff), 0o644); err != nil {
+			return fmt.Errorf("write patch %s: %w", repo, err)
 		}
 	}
 	return nil

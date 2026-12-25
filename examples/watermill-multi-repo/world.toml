@@ -1,0 +1,61 @@
+[world]
+id = "watermill-eventing-postgres-template"
+version = 1
+tier = 2
+verification_tier = "gold"
+timeout_sec = 600
+
+[[repos]]
+name = "watermill"
+mount = "/workspace/watermill"
+url = "https://github.com/ThreeDotsLabs/watermill"
+base_commit = "HEAD"
+build_cmd = "go build ./..."
+cache_paths = ["/root/go/pkg/mod", "/root/.cache/go-build"]
+
+[[repos]]
+name = "watermill-sql"
+mount = "/workspace/watermill-sql"
+url = "https://github.com/ThreeDotsLabs/watermill-sql"
+base_commit = "HEAD"
+build_cmd = "go build ./..."
+cache_paths = ["/root/go/pkg/mod", "/root/.cache/go-build"]
+
+[[repos]]
+name = "watermill-nats"
+mount = "/workspace/watermill-nats"
+url = "https://github.com/ThreeDotsLabs/watermill-nats"
+base_commit = "HEAD"
+build_cmd = "go build ./..."
+cache_paths = ["/root/go/pkg/mod", "/root/.cache/go-build"]
+
+[services.postgres]
+image = "postgres:15.3"
+healthcheck = "pg_isready -U watermill -d watermill"
+
+[services.postgres.env]
+POSTGRES_USER = "watermill"
+POSTGRES_DB = "watermill"
+POSTGRES_PASSWORD = "password"
+
+[services.nats]
+image = "nats:2.10"
+
+[[verifier.stages]]
+name = "compile_all_repos"
+cmd = "cd /workspace && ([ -f go.work ] || go work init ./watermill ./watermill-sql ./watermill-nats) && go build ./watermill/... ./watermill-sql/... ./watermill-nats/..."
+parser = "binary"
+weight = 0.20
+fail_fast = true
+
+[[verifier.stages]]
+name = "postgres_sql_tests"
+cmd = "sh /tests/run_sql_tests.sh"
+parser = "go-test-json"
+weight = 0.40
+
+[[verifier.stages]]
+name = "nats_event_tests"
+cmd = "sh /tests/run_nats_tests.sh"
+parser = "go-test-json"
+weight = 0.40

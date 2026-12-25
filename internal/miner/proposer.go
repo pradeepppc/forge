@@ -26,12 +26,15 @@ type ProposalRequest struct {
 }
 
 // ProposedTask is a candidate RL world proposed offline by an LLM.
+// For healthy HEAD repos, provide FaultEdits (exact search/replace edits that break HEAD);
+// Forge materializes FaultPatches and guaranteed-valid OraclePatches via real `git diff`.
 // VerificationTier is intentionally controlled by the host BaseWorldSpec (not untrusted LLM JSON).
 type ProposedTask struct {
 	ID            string            `json:"id"`
 	Title         string            `json:"title"`
 	InstructionMD string            `json:"instruction_md"`
-	OraclePatches map[string]string `json:"oracle_patches"`
+	FaultEdits    []FaultEdit       `json:"fault_edits,omitempty"`
+	OraclePatches map[string]string `json:"oracle_patches,omitempty"`
 }
 
 // Proposer generates candidate RL tasks offline from a traced cross-repo FeatureSlice.
@@ -168,7 +171,7 @@ func (p *OpenAICompatibleProposer) Propose(ctx context.Context, req ProposalRequ
 				cleanPatches[repo] = diff
 			}
 		}
-		if t.ID == "" || t.InstructionMD == "" || len(cleanPatches) == 0 {
+		if t.ID == "" || t.InstructionMD == "" || (len(cleanPatches) == 0 && len(t.FaultEdits) == 0) {
 			continue
 		}
 		t.OraclePatches = cleanPatches
@@ -222,12 +225,13 @@ func extractJSONFromFence(s string) (string, bool) {
 }
 
 const proposerSystemPrompt = `You are an offline RL environment task designer for Forge.
-Given a traced cross-repo execution slice from a real E2E test, propose realistic software engineering tasks.
+Given a traced cross-repo execution slice from a real passing E2E test at HEAD, propose realistic software engineering tasks by injecting subtle, realistic bugs or coherent feature ablations across the traced repos.
 Rules:
-1. Write instruction_md like a real engineering ticket (symptoms, API contract, acceptance criteria) WITHOUT leaking exact file/line answers.
-2. Provide valid unified diffs in oracle_patches keyed by repo name.
-3. Return ONLY valid JSON matching:
-{"tasks":[{"id":"slug","title":"...","instruction_md":"...","oracle_patches":{"repo-name":"diff --git ..."}}]}`
+1. Output exact search-and-replace fault_edits (repo, file, old, new) that break HEAD in a realistic way while keeping the project compilable (or cleanly ablating a feature). Do NOT write raw unified diffs.
+2. Each "old" snippet must appear verbatim and uniquely in the provided source file.
+3. Write instruction_md like a real engineering ticket (user-visible symptoms, API contract, acceptance criteria) WITHOUT leaking exact file/line answers.
+4. Return ONLY valid JSON matching:
+{"tasks":[{"id":"slug","title":"...","instruction_md":"...","fault_edits":[{"repo":"repo-name","file":"rel/path.go","old":"exact snippet","new":"broken snippet"}]}]}`
 
 func buildProposerUserPrompt(req ProposalRequest, maxProposed int) string {
 	var sb strings.Builder

@@ -117,6 +117,16 @@ func (b *DockerBackend) Start(ctx context.Context, opts StartOptions) (Instance,
 			if err := copyDir(src, dst); err != nil {
 				return cleanupOnErr(fmt.Errorf("stage repo %s: %w", name, err))
 			}
+			// If the world has base_patches/<repo>.patch (HEAD fault injection), apply & commit it
+			// into the staged copy and record refs/forge/base so ExtractDiffs diffs against the broken base.
+			if opts.World.HasBasePatches && !opts.SkipBasePatches {
+				patchFile := filepath.Join(opts.World.BasePatchesDir, name+".patch")
+				if patchBytes, err := os.ReadFile(patchFile); err == nil && len(strings.TrimSpace(string(patchBytes))) > 0 {
+					if err := b.applyBasePatchHost(ctx, dst, patchBytes); err != nil {
+						return cleanupOnErr(fmt.Errorf("apply base_patch for repo %s: %w", name, err))
+					}
+				}
+			}
 			repoHostDirs[name] = dst
 		}
 	}
@@ -333,6 +343,33 @@ func (b *DockerBackend) Fork(ctx context.Context, opts StartOptions, count int) 
 	return instances, nil
 }
 
+func (b *DockerBackend) applyBasePatchHost(ctx context.Context, repoDir string, patchBytes []byte) error {
+	if err := validatePatchDiff(patchBytes); err != nil {
+		return err
+	}
+	res, err := b.runner().Run(ctx, patchBytes, "git", "-C", repoDir, "-c", "safe.directory=*", "apply", "--binary", "--whitespace=nowarn", "-")
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("git apply exited %d: %s", res.ExitCode, strings.TrimSpace(string(res.Stderr)))
+	}
+	for _, gitArgs := range [][]string{
+		{"-C", repoDir, "-c", "safe.directory=*", "add", "-A"},
+		{"-C", repoDir, "-c", "safe.directory=*", "-c", "user.name=forge", "-c", "user.email=forge@local", "commit", "--no-gpg-sign", "-m", "forge: apply base_patch"},
+		{"-C", repoDir, "-c", "safe.directory=*", "update-ref", "refs/forge/base", "HEAD"},
+	} {
+		r, err := b.runner().Run(ctx, nil, "git", gitArgs...)
+		if err != nil {
+			return err
+		}
+		if r.ExitCode != 0 {
+			return fmt.Errorf("git %s exited %d: %s", strings.Join(gitArgs, " "), r.ExitCode, strings.TrimSpace(string(r.Stderr)))
+		}
+	}
+	return nil
+}
+
 func (b *DockerBackend) runChecked(ctx context.Context, stdin []byte, args ...string) error {
 	res, err := b.runner().Run(ctx, stdin, b.dockerBin(), args...)
 	if err != nil {
@@ -424,20 +461,22 @@ if [ -f .git/index ]; then
 else
   rm -f "$tmpidx"
 fi
+base_ref="$FORGE_BASE_COMMIT"
+if git -c safe.directory='*' rev-parse --verify -q refs/forge/base >/dev/null 2>&1; then
+  base_ref="refs/forge/base"
+fi
 GIT_INDEX_FILE="$tmpidx" git \
   -c safe.directory='*' \
   -c core.hooksPath=/dev/null \
   -c core.fsmonitor=false \
-  -c diff.external= \
   -c core.pager=cat \
   add -A
 GIT_INDEX_FILE="$tmpidx" git \
   -c safe.directory='*' \
   -c core.hooksPath=/dev/null \
   -c core.fsmonitor=false \
-  -c diff.external= \
   -c core.pager=cat \
-  diff --no-ext-diff --no-textconv --binary --cached "$FORGE_BASE_COMMIT"`
+  diff --no-ext-diff --no-textconv --binary --cached "$base_ref"`
 
 	for _, repo := range d.world.Spec.Repos {
 		res, err := d.Exec(ctx, diffScript, ExecOptions{

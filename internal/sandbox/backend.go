@@ -77,6 +77,10 @@ type StartOptions struct {
 	// rollout's CoW staging workspace (mounted at the repo's declared Mount path).
 	RepoSourceDirs map[string]string
 
+	// SkipBasePatches skips applying World.BasePatchesDir when RepoSourceDirs already
+	// contains pre-faulted repositories (e.g. during miner Admission Gate evaluation).
+	SkipBasePatches bool
+
 	// HealthcheckTimeout bounds how long Start waits for supporting service healthchecks.
 	// Defaults to 30s.
 	HealthcheckTimeout time.Duration

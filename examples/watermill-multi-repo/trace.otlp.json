@@ -1,0 +1,71 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {"key": "service.name", "value": {"stringValue": "watermill-core"}}
+        ]
+      },
+      "scopeSpans": [
+        {
+          "spans": [
+            {
+              "traceId": "7a8b9c0d1e2f3456",
+              "name": "middleware.Deduplicator",
+              "attributes": [
+                {"key": "forge.e2e_test", "value": {"stringValue": "TestWatermillOutboxPostgresToNATS"}},
+                {"key": "code.filepath", "value": {"stringValue": "message/router/middleware/deduplicator.go"}},
+                {"key": "code.function", "value": {"stringValue": "Middleware"}},
+                {"key": "code.lineno", "value": {"intValue": 30}}
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "resource": {
+        "attributes": [
+          {"key": "service.name", "value": {"stringValue": "watermill-postgres"}}
+        ]
+      },
+      "scopeSpans": [
+        {
+          "spans": [
+            {
+              "traceId": "7a8b9c0d1e2f3456",
+              "name": "sql.DefaultPostgreSQLSchema",
+              "attributes": [
+                {"key": "code.filepath", "value": {"stringValue": "pkg/sql/schema_adapter_postgresql.go"}},
+                {"key": "code.function", "value": {"stringValue": "InsertQuery"}},
+                {"key": "code.lineno", "value": {"intValue": 40}}
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "resource": {
+        "attributes": [
+          {"key": "service.name", "value": {"stringValue": "watermill-nats"}}
+        ]
+      },
+      "scopeSpans": [
+        {
+          "spans": [
+            {
+              "traceId": "7a8b9c0d1e2f3456",
+              "name": "nats.GobMarshaler",
+              "attributes": [
+                {"key": "code.filepath", "value": {"stringValue": "pkg/nats/marshaler.go"}},
+                {"key": "code.function", "value": {"stringValue": "Marshal"}},
+                {"key": "code.lineno", "value": {"intValue": 25}}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
