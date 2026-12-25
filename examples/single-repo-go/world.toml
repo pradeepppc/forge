@@ -1,0 +1,27 @@
+[world]
+id = "single-repo-go-demo"
+version = 1
+tier = 1
+verification_tier = "gold"
+timeout_sec = 300
+
+[[repos]]
+name = "demo-service"
+mount = "/workspace/demo-service"
+url = "https://github.com/pradeepppc/forge"
+base_commit = "HEAD"
+build_cmd = "go build ./..."
+cache_paths = ["/root/go/pkg/mod", "/root/.cache/go-build"]
+
+[[verifier.stages]]
+name = "compile"
+cmd = "go build ./..."
+parser = "binary"
+weight = 0.25
+fail_fast = true
+
+[[verifier.stages]]
+name = "unit_tests"
+cmd = "/tests/run_units.sh"
+parser = "go-test-json"
+weight = 0.75
