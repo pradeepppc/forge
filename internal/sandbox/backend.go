@@ -107,6 +107,11 @@ func (o *StartOptions) ApplyDefaults() error {
 			o.Image = "ubuntu:24.04"
 		}
 	}
+	if o.User == "" {
+		if uid := os.Getuid(); uid > 0 {
+			o.User = fmt.Sprintf("%d:%d", uid, os.Getgid())
+		}
+	}
 	if o.MemoryLimit == "" {
 		o.MemoryLimit = "2g"
 	}

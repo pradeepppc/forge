@@ -160,7 +160,7 @@ func TestDockerBackend_StartAntiHackHealthcheckAndDestroy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("agent sandbox never mounts /tests, uses --internal, --cap-drop ALL, and waits for healthcheck", func(t *testing.T) {
+	t.Run("agent sandbox never mounts tests and uses internal network and cap-drop ALL", func(t *testing.T) {
 		healthAttempts := 0
 		fr := &fakeRunner{
 			fn: func(_ context.Context, _ []byte, _ string, args ...string) (ExecResult, error) {
