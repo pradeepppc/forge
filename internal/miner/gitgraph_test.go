@@ -2,6 +2,7 @@ package miner
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,8 +52,8 @@ func TestAnalyzePatches_AndComplexityGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Mine: %v", err)
 	}
-	if rep.AdmittedCount != 0 || rep.SkippedCount != 1 || !strings.Contains(rep.Outcomes[0].SkippedReason, "complexity_too_low") {
-		t.Fatalf("expected complexity_too_low rejection, got: %+v", rep)
+	if rep.AdmittedCount != 0 || rep.SkippedCount != 1 || !strings.Contains(rep.Outcomes[0].SkippedReason, "complexity_out_of_bounds") {
+		t.Fatalf("expected complexity_out_of_bounds rejection, got: %+v", rep)
 	}
 }
 
@@ -180,5 +181,72 @@ func TestAnalyzePatches_PlusPlusInsideHunkAndSameTimestampOrdering(t *testing.T)
 	}, ClusterOptions{MinCommits: 2})
 	if len(clusters) != 1 || clusters[0].Commits[0].SHA != "fffparent" || clusters[0].Commits[1].SHA != "000child" {
 		t.Fatalf("expected parent ordered before child on identical timestamp, got: %+v", clusters)
+	}
+}
+
+func TestTicketScoping_SpanCap_AndMaxLines(t *testing.T) {
+	// Bare #25 in different repos must NOT collide across repos.
+	tkA := extractTickets("watermill", "Fix bug (#25)")
+	tkB := extractTickets("watermill-sql", "Add index (#25)")
+	if len(tkA) != 1 || tkA[0] != "watermill#25" {
+		t.Fatalf("expected repo-scoped watermill#25, got %v", tkA)
+	}
+	if len(tkB) != 1 || tkB[0] != "watermill-sql#25" {
+		t.Fatalf("expected repo-scoped watermill-sql#25, got %v", tkB)
+	}
+
+	// Explicit cross-repo GitHub ref and JIRA key MUST remain globally shared.
+	tkCross := extractTickets("watermill-nats", "Implements ThreeDotsLabs/watermill#93 and ENG-42 (not https://github.com/org/repo/blob/main/file.go#123)")
+	if len(tkCross) != 2 || tkCross[0] != "ENG-42" || tkCross[1] != "threedotslabs/watermill#93" {
+		t.Fatalf("expected global cross-repo tickets without URL false positive, got %v", tkCross)
+	}
+
+	// MaxClusterSpan must prevent transitive author-window chaining across weeks.
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var chain []CommitNode
+	for i := 0; i < 6; i++ {
+		chain = append(chain, CommitNode{
+			Repo:      "r1",
+			SHA:       fmt.Sprintf("sha-%d", i),
+			ParentSHA: fmt.Sprintf("parent-%d", i),
+			Author:    "dev@example.com",
+			Timestamp: base.Add(time.Duration(i*3) * 24 * time.Hour), // 0, 3, 6, 9, 12, 15 days
+			Subject:   fmt.Sprintf("commit %d", i),
+		})
+	}
+	clusters := BuildFeatureClusters(chain, ClusterOptions{
+		MinCommits:     2,
+		AuthorWindow:   4 * 24 * time.Hour,
+		MaxClusterSpan: 7 * 24 * time.Hour,
+	})
+	if len(clusters) != 2 {
+		t.Fatalf("expected 2 bounded clusters, got %d", len(clusters))
+	}
+	for _, cl := range clusters {
+		span := cl.Commits[len(cl.Commits)-1].Timestamp.Sub(cl.Commits[0].Timestamp)
+		if span > 7*24*time.Hour {
+			t.Fatalf("cluster %s exceeded MaxClusterSpan: %v", cl.ID, span)
+		}
+	}
+
+	// Umbrella ticket spanning beyond MaxClusterSpan must still cluster later consecutive commits.
+	umbrella := BuildFeatureClusters([]CommitNode{
+		{Repo: "r1", SHA: "s0", ParentSHA: "p0", Timestamp: base, Subject: "EPIC-1: init", Tickets: []string{"EPIC-1"}},
+		{Repo: "r1", SHA: "s1", ParentSHA: "p1", Timestamp: base.Add(20 * 24 * time.Hour), Subject: "EPIC-1: phase 2a", Tickets: []string{"EPIC-1"}},
+		{Repo: "r1", SHA: "s2", ParentSHA: "p2", Timestamp: base.Add(21 * 24 * time.Hour), Subject: "EPIC-1: phase 2b", Tickets: []string{"EPIC-1"}},
+	}, ClusterOptions{
+		MinCommits:     2,
+		MaxClusterSpan: 14 * 24 * time.Hour,
+	})
+	if len(umbrella) != 1 || len(umbrella[0].Commits) != 2 || umbrella[0].Commits[0].SHA != "s1" || umbrella[0].Commits[1].SHA != "s2" {
+		t.Fatalf("expected phase 2a+2b clustered after span break, got: %+v", umbrella)
+	}
+
+	// MaxChangedLines must reject oversized mega-diffs.
+	bigDiff := map[string]string{
+		"r1": "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,1 +1,5 @@\n+a\n+b\n+c\n+d\n+e\n",
+	}
+	if _, err := CheckComplexity(bigDiff, ComplexityPolicy{MaxChangedLines: 3}); err == nil {
+		t.Fatalf("expected MaxChangedLines=3 to reject 5-line diff")
 	}
 }

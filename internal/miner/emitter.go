@@ -250,13 +250,13 @@ func (m *Miner) processCandidate(
 		}
 	}
 
-	// Enforce minimum complexity gate BEFORE spinning up expensive Admission Gate containers.
+	// Enforce complexity bounds BEFORE spinning up expensive Admission Gate containers.
 	metrics, compErr := CheckComplexity(oraclePatches, cfg.Complexity)
 	if compErr != nil {
 		return CandidateOutcome{
 			TaskID:        taskID,
 			SliceID:       sliceID,
-			SkippedReason: fmt.Sprintf("complexity_too_low: %v", compErr),
+			SkippedReason: fmt.Sprintf("complexity_out_of_bounds: %v", compErr),
 			Metrics:       &metrics,
 		}, nil
 	}

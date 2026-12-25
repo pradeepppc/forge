@@ -435,3 +435,138 @@ func TestRunAdmissionGate_PassAndRejections(t *testing.T) {
 		}
 	})
 }
+
+func TestVerifyPatches_AppliesHiddenTestPatches(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "world.toml"), []byte(`
+[world]
+id = "test-patches-world"
+version = 1
+verification_tier = "gold"
+timeout_sec = 60
+
+[[repos]]
+name = "core"
+url = "https://example.com/core.git"
+base_commit = "abc"
+mount = "/workspace/core"
+
+[verifier]
+[[verifier.stages]]
+name = "unit"
+cmd = "go test -json ./..."
+parser = "go-test-json"
+weight = 1.0
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "instruction.md"), []byte("implement feature"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "tests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "test_patches"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testDiff := "diff --git a/feature_test.go b/feature_test.go\n--- /dev/null\n+++ b/feature_test.go\n@@ -0,0 +1 @@\n+package core\n"
+	if err := os.WriteFile(filepath.Join(dir, "test_patches", "core.patch"), []byte(testDiff), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err := world.LoadDir(dir)
+	if err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	if !w.HasTestPatches {
+		t.Fatalf("expected HasTestPatches=true")
+	}
+
+	var appliedBatches [][]sandbox.RepoPatch
+	backend := &fakeBackend{
+		newInst: func(_ int, _ sandbox.StartOptions) *fakeInstance {
+			return &fakeInstance{
+				applyFn: func(_ context.Context, patches []sandbox.RepoPatch) error {
+					appliedBatches = append(appliedBatches, patches)
+					return nil
+				},
+				execFn: func(_ context.Context, _ string, _ sandbox.ExecOptions, _ []sandbox.RepoPatch) (sandbox.ExecResult, error) {
+					return sandbox.ExecResult{ExitCode: 0, Stdout: []byte("{\"Action\":\"pass\",\"Package\":\"p\",\"Test\":\"T1\"}\n")}, nil
+				},
+			}
+		},
+	}
+
+	v := New(backend)
+	// Candidate touches BOTH a.go and feature_test.go (owned by test_patches/); verifier must strip feature_test.go.
+	candDiff := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+new\n" +
+		"diff --git a/feature_test.go b/feature_test.go\n--- /dev/null\n+++ b/feature_test.go\n@@ -0,0 +1 @@\n+// tampered\n"
+	res, err := v.VerifyPatches(context.Background(), w, []sandbox.RepoPatch{
+		{RepoName: "core", Mount: "/workspace/core", Diff: []byte(candDiff)},
+	})
+	if err != nil {
+		t.Fatalf("VerifyPatches: %v", err)
+	}
+	if res.AppliedPatches != 1 || res.AppliedTestPatches != 1 || !res.Reward.AllPassed {
+		t.Fatalf("expected 1 code patch + 1 test patch applied and AllPassed=true, got: %+v", res)
+	}
+	if len(appliedBatches) != 2 {
+		t.Fatalf("expected 2 ApplyPatches calls (code then test_patches), got %d", len(appliedBatches))
+	}
+	if strings.Contains(string(appliedBatches[0][0].Diff), "feature_test.go") {
+		t.Fatalf("candidate diff should have had feature_test.go stripped, got: %s", string(appliedBatches[0][0].Diff))
+	}
+	if !strings.Contains(string(appliedBatches[1][0].Diff), "feature_test.go") {
+		t.Fatalf("second ApplyPatches batch should be test_patches, got: %s", string(appliedBatches[1][0].Diff))
+	}
+
+	// Control 1 (no-op) must FAIL admission if test_patches/ fails to apply.
+	if err := os.MkdirAll(filepath.Join(dir, "solution"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "solution", "core.patch"), []byte("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w, err = world.LoadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failingTestBackend := &fakeBackend{
+		newInst: func(_ int, _ sandbox.StartOptions) *fakeInstance {
+			return &fakeInstance{
+				applyFn: func(_ context.Context, patches []sandbox.RepoPatch) error {
+					if len(patches) > 0 && strings.Contains(string(patches[0].Diff), "feature_test.go") {
+						return errors.New("patch does not apply")
+					}
+					return nil
+				},
+			}
+		},
+	}
+	rep, err := New(failingTestBackend).RunAdmissionGate(context.Background(), w, AdmissionOptions{SkipMutationGate: true})
+	if err != nil {
+		t.Fatalf("RunAdmissionGate: %v", err)
+	}
+	if rep.Admitted || !strings.Contains(strings.Join(rep.FailureReasons, ";"), "no-op control failed: apply test_patches") {
+		t.Fatalf("expected no-op control failure when test_patches fails to apply, got: %+v", rep)
+	}
+
+	// Symlink escape in test_patches/ must fail BEFORE Backend.Start is called.
+	outside := filepath.Join(t.TempDir(), "secret.patch")
+	if err := os.WriteFile(outside, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(dir, "test_patches", "core.patch"))
+	if err := os.Symlink(outside, filepath.Join(dir, "test_patches", "core.patch")); err != nil {
+		t.Fatal(err)
+	}
+	neverStart := &fakeBackend{
+		newInst: func(_ int, _ sandbox.StartOptions) *fakeInstance {
+			t.Fatalf("Backend.Start must not be called when test_patches/ has symlink escape")
+			return nil
+		},
+	}
+	if _, err := New(neverStart).VerifyPatches(context.Background(), w, nil); err == nil || !strings.Contains(err.Error(), "escapes world directory") {
+		t.Fatalf("expected symlink escape error before container start, got: %v", err)
+	}
+}

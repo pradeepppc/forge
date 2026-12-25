@@ -19,6 +19,8 @@ type LoadedWorld struct {
 	HasSolution    bool
 	BasePatchesDir string
 	HasBasePatches bool
+	TestPatchesDir string
+	HasTestPatches bool
 }
 
 // ParseTOML decodes, applies defaults to, and validates a WorldSpec from raw TOML bytes.
@@ -110,6 +112,10 @@ func LoadDir(dir string) (*LoadedWorld, error) {
 	bpInfo, bpErr := os.Stat(basePatchesDir)
 	hasBasePatches := bpErr == nil && bpInfo.IsDir()
 
+	testPatchesDir := filepath.Join(absDir, "test_patches")
+	tpInfo, tpErr := os.Stat(testPatchesDir)
+	hasTestPatches := tpErr == nil && tpInfo.IsDir()
+
 	return &LoadedWorld{
 		Dir:            absDir,
 		Spec:           *spec,
@@ -119,6 +125,8 @@ func LoadDir(dir string) (*LoadedWorld, error) {
 		HasSolution:    hasSolution,
 		BasePatchesDir: basePatchesDir,
 		HasBasePatches: hasBasePatches,
+		TestPatchesDir: testPatchesDir,
+		HasTestPatches: hasTestPatches,
 	}, nil
 }
 

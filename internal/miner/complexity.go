@@ -7,10 +7,11 @@ import (
 	"strings"
 )
 
-// ComplexityPolicy enforces minimum scale on mined tasks so trivial 1-line bugs
-// are rejected before entering the Admission Gate when training frontier models.
+// ComplexityPolicy enforces size bounds on mined tasks so trivial 1-line bugs
+// and runaway mega-diffs are rejected before entering the Admission Gate.
 type ComplexityPolicy struct {
 	MinChangedLines int // minimum total added + removed code lines across all repos (0 = disabled)
+	MaxChangedLines int // maximum total added + removed code lines across all repos (0 = disabled)
 	MinFiles        int // minimum distinct files modified across all repos (0 = disabled)
 	MinRepos        int // minimum distinct repos with non-empty diffs (0 = disabled)
 }
@@ -121,11 +122,14 @@ func parseDiffHeaderPath(raw, prefix string) string {
 	return strings.TrimSpace(target)
 }
 
-// CheckComplexity verifies patches satisfy policy, returning a clear error if below threshold.
+// CheckComplexity verifies patches satisfy policy, returning a clear error if outside bounds.
 func CheckComplexity(patches map[string]string, policy ComplexityPolicy) (PatchMetrics, error) {
 	m := AnalyzePatches(patches)
 	if policy.MinChangedLines > 0 && m.ChangedLines < policy.MinChangedLines {
 		return m, fmt.Errorf("changed_lines=%d < min_lines=%d", m.ChangedLines, policy.MinChangedLines)
+	}
+	if policy.MaxChangedLines > 0 && m.ChangedLines > policy.MaxChangedLines {
+		return m, fmt.Errorf("changed_lines=%d > max_lines=%d", m.ChangedLines, policy.MaxChangedLines)
 	}
 	if policy.MinFiles > 0 && m.FilesTouched < policy.MinFiles {
 		return m, fmt.Errorf("files_touched=%d < min_files=%d", m.FilesTouched, policy.MinFiles)

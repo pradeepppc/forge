@@ -59,22 +59,38 @@ func LoadOraclePatches(w *world.LoadedWorld) ([]sandbox.RepoPatch, error) {
 	if !w.HasSolution || strings.TrimSpace(w.SolutionDir) == "" {
 		return nil, fmt.Errorf("world %q has no solution/ directory", w.Spec.World.ID)
 	}
+	return loadPatchDir(w, w.SolutionDir, "solution", true)
+}
+
+// LoadTestPatches reads optional test_patches/<repo.Name>.patch files for clean-room verification.
+// These patches are never exposed to the agent during rollout and are applied only in the verifier sandbox.
+func LoadTestPatches(w *world.LoadedWorld) ([]sandbox.RepoPatch, error) {
+	if w == nil {
+		return nil, fmt.Errorf("world is nil")
+	}
+	if !w.HasTestPatches || strings.TrimSpace(w.TestPatchesDir) == "" {
+		return nil, nil
+	}
+	return loadPatchDir(w, w.TestPatchesDir, "test_patches", false)
+}
+
+func loadPatchDir(w *world.LoadedWorld, patchDir, label string, requireNonEmpty bool) ([]sandbox.RepoPatch, error) {
 	realWorldDir, err := filepath.EvalSymlinks(w.Dir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve world dir: %w", err)
 	}
-	realSolDir, err := filepath.EvalSymlinks(w.SolutionDir)
+	realPatchDir, err := filepath.EvalSymlinks(patchDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve solution dir: %w", err)
+		return nil, fmt.Errorf("resolve %s dir: %w", label, err)
 	}
-	if !isContainedIn(realWorldDir, realSolDir) {
-		return nil, fmt.Errorf("solution dir %s escapes world directory", w.SolutionDir)
+	if !isContainedIn(realWorldDir, realPatchDir) {
+		return nil, fmt.Errorf("%s dir %s escapes world directory", label, patchDir)
 	}
 
 	patches := make([]sandbox.RepoPatch, 0, len(w.Spec.Repos))
 	nonEmpty := 0
 	for _, repo := range w.Spec.Repos {
-		patchPath := filepath.Join(w.SolutionDir, repo.Name+".patch")
+		patchPath := filepath.Join(patchDir, repo.Name+".patch")
 		linfo, lerr := os.Lstat(patchPath)
 		if os.IsNotExist(lerr) {
 			patches = append(patches, sandbox.RepoPatch{
@@ -84,30 +100,33 @@ func LoadOraclePatches(w *world.LoadedWorld) ([]sandbox.RepoPatch, error) {
 			continue
 		}
 		if lerr != nil {
-			return nil, fmt.Errorf("stat oracle patch %s: %w", patchPath, lerr)
+			return nil, fmt.Errorf("stat %s patch %s: %w", label, patchPath, lerr)
 		}
 		if linfo.IsDir() {
-			return nil, fmt.Errorf("oracle patch %s is a directory", patchPath)
+			return nil, fmt.Errorf("%s patch %s is a directory", label, patchPath)
 		}
 		// Reject dangling symlinks or symlinks escaping the world directory.
 		realPatch, err := filepath.EvalSymlinks(patchPath)
 		if err != nil {
-			return nil, fmt.Errorf("resolve oracle patch %s: %w", patchPath, err)
+			return nil, fmt.Errorf("resolve %s patch %s: %w", label, patchPath, err)
 		}
 		if !isContainedIn(realWorldDir, realPatch) {
-			return nil, fmt.Errorf("oracle patch %s escapes world directory", patchPath)
+			return nil, fmt.Errorf("%s patch %s escapes world directory", label, patchPath)
 		}
 		info, err := os.Stat(realPatch)
 		if err != nil {
-			return nil, fmt.Errorf("stat resolved oracle patch %s: %w", patchPath, err)
+			return nil, fmt.Errorf("stat resolved %s patch %s: %w", label, patchPath, err)
 		}
 		if info.IsDir() {
-			return nil, fmt.Errorf("oracle patch %s resolves to a directory", patchPath)
+			return nil, fmt.Errorf("%s patch %s resolves to a directory", label, patchPath)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s patch %s is not a regular file", label, patchPath)
 		}
 
 		data, err := os.ReadFile(realPatch)
 		if err != nil {
-			return nil, fmt.Errorf("read oracle patch %s: %w", patchPath, err)
+			return nil, fmt.Errorf("read %s patch %s: %w", label, patchPath, err)
 		}
 		if len(strings.TrimSpace(string(data))) > 0 {
 			nonEmpty++
@@ -118,8 +137,8 @@ func LoadOraclePatches(w *world.LoadedWorld) ([]sandbox.RepoPatch, error) {
 			Diff:     data,
 		})
 	}
-	if nonEmpty == 0 {
-		return nil, fmt.Errorf("world %q solution/ contains no non-empty <repo>.patch files", w.Spec.World.ID)
+	if requireNonEmpty && nonEmpty == 0 {
+		return nil, fmt.Errorf("world %q %s/ contains no non-empty <repo>.patch files", w.Spec.World.ID, label)
 	}
 	return patches, nil
 }
@@ -179,7 +198,10 @@ func (v *Verifier) RunAdmissionGate(ctx context.Context, w *world.LoadedWorld, o
 		return report, fmt.Errorf("no-op control infra error: %w", err)
 	}
 	report.NoopResult = noopRes
-	if noopRes.Reward.AllPassed || noopRes.Reward.TotalScore > maxNoopScore {
+	if noopRes.PatchError != "" {
+		report.FailureReasons = append(report.FailureReasons,
+			fmt.Sprintf("no-op control failed: %s", noopRes.PatchError))
+	} else if noopRes.Reward.AllPassed || noopRes.Reward.TotalScore > maxNoopScore {
 		report.FailureReasons = append(report.FailureReasons,
 			fmt.Sprintf("no-op control failed: untouched workspace scored %.4f (all_passed=%v, max_allowed=%.4f)",
 				noopRes.Reward.TotalScore, noopRes.Reward.AllPassed, maxNoopScore))

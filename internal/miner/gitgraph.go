@@ -12,10 +12,11 @@ import (
 )
 
 var (
-	jiraTicketRe  = regexp.MustCompile(`\b[A-Z]{2,10}-[0-9]{1,7}\b`)
-	ghIssueRe     = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_])#([0-9]{2,7})\b`)
-	commitRecSep  = "\x1e"
-	commitUnitSep = "\x1f"
+	jiraTicketRe       = regexp.MustCompile(`\b[A-Z]{2,10}-[0-9]{1,7}\b`)
+	ghCrossRepoIssueRe = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_./-])([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)#([0-9]{1,7})\b`)
+	ghIssueRe          = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_./-])#([0-9]{1,7})\b`)
+	commitRecSep       = "\x1e"
+	commitUnitSep      = "\x1f"
 )
 
 // CommitNode represents a single non-merge commit in one repository.
@@ -37,6 +38,7 @@ type ClusterOptions struct {
 	MinCommits         int           // minimum commits per feature cluster (default 2)
 	MaxCommitsPerRepo  int           // how far back to scan each repo (default 200)
 	AuthorWindow       time.Duration // group same-author commits within this window (0 = tickets only)
+	MaxClusterSpan     time.Duration // maximum total time span (last - first commit) for a cluster (0 = unlimited)
 	RequireCrossRepo   bool          // keep only clusters touching >= 2 repos
 	RequireTestChanges bool          // keep only clusters that include test file changes
 }
@@ -115,7 +117,7 @@ func ScanRepoCommits(ctx context.Context, repoName, repoDir string, maxCommits i
 		}
 		sort.Strings(files)
 
-		tickets := extractTickets(subject + "\n" + body)
+		tickets := extractTickets(repoName, subject+"\n"+body)
 		nodes = append(nodes, CommitNode{
 			Repo:      repoName,
 			SHA:       sha,
@@ -161,8 +163,12 @@ func BuildFeatureClusters(commits []CommitNode, opts ClusterOptions) []FeatureCl
 	})
 
 	parent := make([]int, len(sorted))
+	compMin := make([]time.Time, len(sorted))
+	compMax := make([]time.Time, len(sorted))
 	for i := range parent {
 		parent[i] = i
+		compMin[i] = sorted[i].Timestamp
+		compMax[i] = sorted[i].Timestamp
 	}
 	var find func(int) int
 	find = func(x int) int {
@@ -174,24 +180,41 @@ func BuildFeatureClusters(commits []CommitNode, opts ClusterOptions) []FeatureCl
 	}
 	union := func(a, b int) {
 		ra, rb := find(a), find(b)
-		if ra != rb {
-			if ra < rb {
-				parent[rb] = ra
-			} else {
-				parent[ra] = rb
-			}
+		if ra == rb {
+			return
+		}
+		mergedMin := compMin[ra]
+		if compMin[rb].Before(mergedMin) {
+			mergedMin = compMin[rb]
+		}
+		mergedMax := compMax[ra]
+		if compMax[rb].After(mergedMax) {
+			mergedMax = compMax[rb]
+		}
+		if opts.MaxClusterSpan > 0 && mergedMax.Sub(mergedMin) > opts.MaxClusterSpan {
+			return
+		}
+		if ra < rb {
+			parent[rb] = ra
+			compMin[ra] = mergedMin
+			compMax[ra] = mergedMax
+		} else {
+			parent[ra] = rb
+			compMin[rb] = mergedMin
+			compMax[rb] = mergedMax
 		}
 	}
 
 	// Edge 1: Shared ticket / issue ID across repos.
-	ticketFirst := make(map[string]int)
+	// Track the most recent commit per ticket so an umbrella ticket spanning beyond
+	// MaxClusterSpan can still form a fresh bounded cluster on subsequent commits.
+	ticketLast := make(map[string]int)
 	for i, c := range sorted {
 		for _, tk := range c.Tickets {
-			if prev, exists := ticketFirst[tk]; exists {
+			if prev, exists := ticketLast[tk]; exists {
 				union(prev, i)
-			} else {
-				ticketFirst[tk] = i
 			}
+			ticketLast[tk] = i
 		}
 	}
 
@@ -464,14 +487,27 @@ func IsTestFile(relPath string) bool {
 		strings.HasSuffix(base, "tests.java")
 }
 
-func extractTickets(text string) []string {
+func extractTickets(repoName, text string) []string {
 	seen := make(map[string]struct{})
 	for _, m := range jiraTicketRe.FindAllString(text, -1) {
 		seen[m] = struct{}{}
 	}
+	// Cross-repo explicit GitHub refs (owner/repo#123) are globally unique.
+	for _, sub := range ghCrossRepoIssueRe.FindAllStringSubmatch(text, -1) {
+		if len(sub) >= 3 {
+			seen[strings.ToLower(sub[1])+"#"+sub[2]] = struct{}{}
+		}
+	}
+	// Bare #123 refs are repo-local on GitHub and must be scoped to repoName
+	// so unrelated PRs with the same number in different repos never collide.
+	lowerRepo := strings.ToLower(strings.TrimSpace(repoName))
 	for _, sub := range ghIssueRe.FindAllStringSubmatch(text, -1) {
 		if len(sub) >= 2 {
-			seen["#"+sub[1]] = struct{}{}
+			if lowerRepo != "" {
+				seen[lowerRepo+"#"+sub[1]] = struct{}{}
+			} else {
+				seen["#"+sub[1]] = struct{}{}
+			}
 		}
 	}
 	return sortedSet(seen)

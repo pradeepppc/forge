@@ -16,11 +16,12 @@ const destroyTimeout = 30 * time.Second
 
 // VerifyResult captures the full outcome of a clean-room verification run.
 type VerifyResult struct {
-	Reward         world.RewardReport `json:"reward"`
-	DeployOK       bool               `json:"deploy_ok"`
-	DeployError    string             `json:"deploy_error,omitempty"`
-	AppliedPatches int                `json:"applied_patches"`
-	PatchError     string             `json:"patch_error,omitempty"`
+	Reward             world.RewardReport `json:"reward"`
+	DeployOK           bool               `json:"deploy_ok"`
+	DeployError        string             `json:"deploy_error,omitempty"`
+	AppliedPatches     int                `json:"applied_patches"`
+	AppliedTestPatches int                `json:"applied_test_patches,omitempty"`
+	PatchError         string             `json:"patch_error,omitempty"`
 }
 
 // Verifier grades patches and agent sandboxes in fresh, immutable clean-room sandboxes.
@@ -77,6 +78,33 @@ func (v *Verifier) VerifyPatches(ctx context.Context, w *world.LoadedWorld, patc
 		defer cancel()
 	}
 
+	// Load and validate hidden verification test_patches/ BEFORE starting any container (fail-fast).
+	var testPatches []sandbox.RepoPatch
+	nonEmptyTests := 0
+	var testPathsByRepo map[string]map[string]struct{}
+	if w.HasTestPatches {
+		var err error
+		testPatches, err = LoadTestPatches(w)
+		if err != nil {
+			return VerifyResult{}, fmt.Errorf("load test_patches: %w", err)
+		}
+		testPathsByRepo = make(map[string]map[string]struct{})
+		for _, tp := range testPatches {
+			if len(strings.TrimSpace(string(tp.Diff))) > 0 {
+				nonEmptyTests++
+				paths := extractDiffPaths(tp.Diff)
+				if len(paths) > 0 {
+					if testPathsByRepo[tp.RepoName] == nil {
+						testPathsByRepo[tp.RepoName] = make(map[string]struct{}, len(paths))
+					}
+					for _, p := range paths {
+						testPathsByRepo[tp.RepoName][p] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
 	opts := v.BaseStartOpts
 	opts.RepoSourceDirs = maps.Clone(v.BaseStartOpts.RepoSourceDirs)
 	opts.World = w
@@ -98,14 +126,21 @@ func (v *Verifier) VerifyPatches(ctx context.Context, w *world.LoadedWorld, patc
 		DeployOK: true,
 	}
 
+	// Strip any candidate diff sections that touch files owned by hidden test_patches/
+	// to prevent both spurious git-apply conflicts and test-tampering reward hacks.
+	candidatePatches := patches
+	if len(testPathsByRepo) > 0 && len(patches) > 0 {
+		candidatePatches = filterPatchesExcludingPaths(patches, testPathsByRepo)
+	}
+
 	nonEmpty := 0
-	for _, p := range patches {
+	for _, p := range candidatePatches {
 		if len(strings.TrimSpace(string(p.Diff))) > 0 {
 			nonEmpty++
 		}
 	}
 	if nonEmpty > 0 {
-		if err := inst.ApplyPatches(ctx, patches); err != nil {
+		if err := inst.ApplyPatches(ctx, candidatePatches); err != nil {
 			if isInfraOrCancelErr(parentCtx, err) {
 				return result, fmt.Errorf("apply patches aborted: %w", err)
 			}
@@ -115,6 +150,20 @@ func (v *Verifier) VerifyPatches(ctx context.Context, w *world.LoadedWorld, patc
 			return result, nil
 		}
 		result.AppliedPatches = nonEmpty
+	}
+
+	// Apply hidden verification test_patches/ ONLY in the clean-room verifier sandbox.
+	if nonEmptyTests > 0 {
+		if err := inst.ApplyPatches(ctx, testPatches); err != nil {
+			if isInfraOrCancelErr(parentCtx, err) {
+				return result, fmt.Errorf("apply test_patches aborted: %w", err)
+			}
+			result.DeployOK = false
+			result.PatchError = fmt.Sprintf("apply test_patches: %v", err)
+			result.Reward = world.RewardReport{TotalScore: 0, AllPassed: false}
+			return result, nil
+		}
+		result.AppliedTestPatches = nonEmptyTests
 	}
 
 	// Optional [deploy] stage + healthcheck polling for live-sandbox worlds.
@@ -142,6 +191,113 @@ func isInfraOrCancelErr(parentCtx context.Context, err error) bool {
 		return true
 	}
 	return errors.Is(err, context.Canceled) || errors.Is(err, sandbox.ErrInstanceDestroyed)
+}
+
+// extractDiffPaths returns all repository-relative file paths touched by a unified git diff.
+func extractDiffPaths(diff []byte) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, section := range splitGitDiffSections(string(diff)) {
+		for _, p := range sectionPaths(section) {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+// filterPatchesExcludingPaths drops per-file diff sections from candidate patches whose
+// paths overlap with hidden test_patches/ for the same repo.
+func filterPatchesExcludingPaths(patches []sandbox.RepoPatch, excludedByRepo map[string]map[string]struct{}) []sandbox.RepoPatch {
+	out := make([]sandbox.RepoPatch, 0, len(patches))
+	for _, p := range patches {
+		excluded := excludedByRepo[p.RepoName]
+		if len(excluded) == 0 || len(strings.TrimSpace(string(p.Diff))) == 0 {
+			out = append(out, p)
+			continue
+		}
+		var kept strings.Builder
+		for _, section := range splitGitDiffSections(string(p.Diff)) {
+			overlap := false
+			for _, sp := range sectionPaths(section) {
+				if _, hit := excluded[sp]; hit {
+					overlap = true
+					break
+				}
+			}
+			if !overlap {
+				kept.WriteString(section)
+			}
+		}
+		cp := p
+		cp.Diff = []byte(kept.String())
+		out = append(out, cp)
+	}
+	return out
+}
+
+func splitGitDiffSections(diff string) []string {
+	if diff == "" {
+		return nil
+	}
+	var sections []string
+	start := 0
+	for i := 0; i < len(diff); {
+		if i > start && strings.HasPrefix(diff[i:], "diff --git ") && diff[i-1] == '\n' {
+			sections = append(sections, diff[start:i])
+			start = i
+		}
+		nl := strings.IndexByte(diff[i:], '\n')
+		if nl < 0 {
+			break
+		}
+		i += nl + 1
+	}
+	if start < len(diff) {
+		sections = append(sections, diff[start:])
+	}
+	return sections
+}
+
+func sectionPaths(section string) []string {
+	var paths []string
+	seen := make(map[string]struct{})
+	add := func(raw, prefix string) {
+		p := strings.TrimSpace(raw)
+		if tab := strings.IndexByte(p, '\t'); tab >= 0 {
+			p = p[:tab]
+		}
+		p = strings.Trim(p, "\"")
+		if p == "" || p == "/dev/null" {
+			return
+		}
+		p = strings.TrimPrefix(p, prefix)
+		if p != "" {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				paths = append(paths, p)
+			}
+		}
+	}
+	for _, line := range strings.Split(section, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.HasPrefix(line, "@@ ") {
+			break
+		}
+		switch {
+		case strings.HasPrefix(line, "--- "):
+			add(strings.TrimPrefix(line, "--- "), "a/")
+		case strings.HasPrefix(line, "+++ "):
+			add(strings.TrimPrefix(line, "+++ "), "b/")
+		case strings.HasPrefix(line, "rename from "):
+			add(strings.TrimPrefix(line, "rename from "), "")
+		case strings.HasPrefix(line, "rename to "):
+			add(strings.TrimPrefix(line, "rename to "), "")
+		}
+	}
+	return paths
 }
 
 func (v *Verifier) runDeploy(ctx, parentCtx context.Context, inst sandbox.Instance, deploy *world.DeploySpec) error {

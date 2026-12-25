@@ -462,9 +462,11 @@ func runMineGit(ctx context.Context, args []string) error {
 	maxCommits := fs.Int("max-commits", 200, "maximum commits to scan per repo")
 	minCommits := fs.Int("min-commits", 2, "minimum commits per multi-CL feature cluster")
 	authorWindowHrs := fs.Int("author-window-hours", 72, "group same-author commits within N hours (0 = tickets only)")
+	maxSpanDays := fs.Int("max-span-days", 14, "maximum total calendar span (days) for a single feature cluster (0 = unlimited)")
 	requireCrossRepo := fs.Bool("cross-repo-only", false, "keep only feature clusters touching >= 2 repos")
 	requireTests := fs.Bool("require-tests", false, "keep only feature clusters containing test changes")
 	minLines := fs.Int("min-lines", 20, "minimum changed code lines per tier")
+	maxLines := fs.Int("max-lines", 2000, "maximum changed code lines per tier (0 = unlimited)")
 	minFiles := fs.Int("min-files", 1, "minimum distinct code files per tier")
 	minRepos := fs.Int("min-repos", 1, "minimum distinct repos per tier")
 	maxClusters := fs.Int("max-clusters", 10, "maximum feature clusters to materialize")
@@ -484,8 +486,14 @@ func runMineGit(ctx context.Context, args []string) error {
 	if strings.TrimSpace(*templatePath) == "" || strings.TrimSpace(*testsDir) == "" || strings.TrimSpace(*outDir) == "" || len(repos) == 0 {
 		return fmt.Errorf("usage: forge mine-git --template <world.toml> --tests <dir> --out <dir> --repo name=/path [flags]")
 	}
-	if *maxCommits <= 0 || *minCommits <= 0 || *maxClusters <= 0 || *authorWindowHrs < 0 || *minLines < 0 || *minFiles < 0 || *minRepos < 0 {
+	if *maxCommits <= 0 || *minCommits <= 0 || *maxClusters <= 0 || *authorWindowHrs < 0 || *maxSpanDays < 0 || *minLines < 0 || *maxLines < 0 || *minFiles < 0 || *minRepos < 0 {
 		return fmt.Errorf("numeric flags must be positive (and thresholds/window >= 0)")
+	}
+	if *maxSpanDays > 36500 {
+		return fmt.Errorf("--max-span-days (%d) must be <= 36500", *maxSpanDays)
+	}
+	if *maxLines > 0 && *minLines > *maxLines {
+		return fmt.Errorf("--min-lines (%d) must not exceed --max-lines (%d)", *minLines, *maxLines)
 	}
 
 	baseSpec, err := world.LoadFile(*templatePath)
@@ -519,12 +527,14 @@ func runMineGit(ctx context.Context, args []string) error {
 		MinCommits:         *minCommits,
 		MaxCommitsPerRepo:  *maxCommits,
 		AuthorWindow:       time.Duration(*authorWindowHrs) * time.Hour,
+		MaxClusterSpan:     time.Duration(*maxSpanDays) * 24 * time.Hour,
 		RequireCrossRepo:   *requireCrossRepo,
 		RequireTestChanges: *requireTests,
 	})
 
 	policy := miner.ComplexityPolicy{
 		MinChangedLines: *minLines,
+		MaxChangedLines: *maxLines,
 		MinFiles:        *minFiles,
 		MinRepos:        *minRepos,
 	}
