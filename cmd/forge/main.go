@@ -185,8 +185,10 @@ func runMine(ctx context.Context, args []string) error {
 	testsDir := fs.String("tests", "", "path to verifier tests/ directory (required)")
 	fixturesDir := fs.String("fixtures", "", "optional path to fixtures/ directory")
 	outDir := fs.String("out", "", "output directory for admitted worlds (required)")
-	baseURL := fs.String("base-url", "https://api.openai.com/v1", "OpenAI-compatible LLM base URL")
-	model := fs.String("model", "gpt-4o", "offline proposer model name")
+	proposerMode := fs.String("proposer", "llm", "task proposer: llm | deterministic | file")
+	proposalsFile := fs.String("proposals", "", "path to static proposals JSON file (for --proposer file)")
+	baseURL := fs.String("base-url", "https://api.openai.com/v1", "OpenAI-compatible LLM base URL (for --proposer llm)")
+	model := fs.String("model", "gpt-4o", "offline proposer model name (for --proposer llm)")
 	image := fs.String("image", "ubuntu:24.04", "workspace container image for admission gate")
 	user := fs.String("user", "", "workspace container user/uid (e.g. 1000:1000)")
 	maxTasks := fs.Int("max-tasks", 10, "maximum number of admitted worlds to emit")
@@ -217,6 +219,48 @@ func runMine(ctx context.Context, args []string) error {
 		return fmt.Errorf("--max-per-slice must be > 0 (got %d)", *maxPerSlice)
 	}
 
+	proposerExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "proposer" {
+			proposerExplicit = true
+		}
+	})
+
+	mode := strings.ToLower(strings.TrimSpace(*proposerMode))
+	if strings.TrimSpace(*proposalsFile) != "" {
+		if !proposerExplicit {
+			mode = "file"
+		} else if mode != "file" {
+			return fmt.Errorf("--proposals can only be used with --proposer=file (got --proposer=%s)", mode)
+		}
+	}
+
+	var proposer miner.Proposer
+	switch mode {
+	case "deterministic":
+		proposer = &miner.DeterministicProposer{}
+	case "file":
+		if strings.TrimSpace(*proposalsFile) == "" {
+			return fmt.Errorf("--proposals <file.json> is required when --proposer=file")
+		}
+		proposer = &miner.FileProposer{Path: *proposalsFile}
+	case "llm", "":
+		apiKey := os.Getenv("FORGE_LLM_API_KEY")
+		if apiKey == "" {
+			apiKey = os.Getenv("OPENAI_API_KEY")
+		}
+		if apiKey == "" && strings.Contains(*baseURL, "api.openai.com") {
+			return fmt.Errorf("FORGE_LLM_API_KEY or OPENAI_API_KEY must be set when using %s (or pass --proposer deterministic)", *baseURL)
+		}
+		proposer = &miner.OpenAICompatibleProposer{
+			BaseURL: *baseURL,
+			APIKey:  apiKey,
+			Model:   *model,
+		}
+	default:
+		return fmt.Errorf("unknown --proposer %q: must be llm, deterministic, or file", mode)
+	}
+
 	traceBytes, err := os.ReadFile(*tracePath)
 	if err != nil {
 		return fmt.Errorf("read trace file: %w", err)
@@ -231,14 +275,6 @@ func runMine(ctx context.Context, args []string) error {
 		return fmt.Errorf("load template world.toml: %w", err)
 	}
 
-	apiKey := os.Getenv("FORGE_LLM_API_KEY")
-	if apiKey == "" {
-		apiKey = os.Getenv("OPENAI_API_KEY")
-	}
-	if apiKey == "" && strings.Contains(*baseURL, "api.openai.com") {
-		return fmt.Errorf("FORGE_LLM_API_KEY or OPENAI_API_KEY must be set when using %s", *baseURL)
-	}
-
 	v := verifier.New(sandbox.NewDockerBackend())
 	v.BaseStartOpts = sandbox.StartOptions{
 		Image:          *image,
@@ -247,11 +283,7 @@ func runMine(ctx context.Context, args []string) error {
 	}
 
 	m := &miner.Miner{
-		Proposer: &miner.OpenAICompatibleProposer{
-			BaseURL: *baseURL,
-			APIKey:  apiKey,
-			Model:   *model,
-		},
+		Proposer: proposer,
 		Verifier: v,
 	}
 
@@ -353,7 +385,7 @@ func printUsage() {
 Usage:
   forge validate <world-dir>        Validate a world directory (world.toml, instruction.md, tests/)
   forge verify [flags] <world-dir>  Run the 4-stage Admission Gate (no-op, oracle, determinism, mutants)
-  forge mine [flags]                Mine verified RL worlds from OTLP traces + offline LLM proposer
+  forge mine [flags]                Mine verified RL worlds from OTLP traces (llm, deterministic, or file proposer)
   forge daemon [flags]              Start the Unix-socket RL EnvPool daemon for Python trainers
   forge version                     Print forge version
   forge help                        Show this help message`)

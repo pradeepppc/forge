@@ -158,26 +158,7 @@ func (p *OpenAICompatibleProposer) Propose(ctx context.Context, req ProposalRequ
 		return nil, fmt.Errorf("decode proposed tasks JSON: %w", err)
 	}
 
-	valid := make([]ProposedTask, 0, min(len(env.Tasks), maxProposed))
-	for _, t := range env.Tasks {
-		if len(valid) >= maxProposed {
-			break
-		}
-		t.ID = sanitizeSlug(t.ID)
-		t.InstructionMD = strings.TrimSpace(t.InstructionMD)
-		cleanPatches := make(map[string]string, len(t.OraclePatches))
-		for repo, diff := range t.OraclePatches {
-			if strings.TrimSpace(diff) != "" {
-				cleanPatches[repo] = diff
-			}
-		}
-		if t.ID == "" || t.InstructionMD == "" || (len(cleanPatches) == 0 && len(t.FaultEdits) == 0) {
-			continue
-		}
-		t.OraclePatches = cleanPatches
-		valid = append(valid, t)
-	}
-	return valid, nil
+	return filterProposedTasks(env.Tasks, maxProposed), nil
 }
 
 func decodeProposalEnvelope(raw string) (proposalEnvelope, error) {
